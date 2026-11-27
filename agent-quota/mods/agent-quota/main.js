@@ -3,6 +3,8 @@ import { h_flex, v_flex } from "gpui-base";
 import {
   spaces,
   agents,
+  focused,
+  terminals,
   theme,
   run,
   window,
@@ -15,7 +17,14 @@ import {
   props
 } from "herdr";
 import { PROVIDERS } from "./providers/index.js";
-import { formatCountdown, mergeProviderResult, resolveActiveTab } from "./helpers.js";
+import {
+  formatCountdown,
+  formatTokenCount,
+  mergeProviderResult,
+  resolveActiveTab,
+  resolveAgyContextForTerminal,
+  resolveFocusedAgyContext
+} from "./helpers.js";
 
 export default class AgentQuota extends View {
   init(initialProps, cx) {
@@ -25,7 +34,9 @@ export default class AgentQuota extends View {
     this.lastPropTab = p.tab;
     this.activeTab = resolveActiveTab(p.tab, PROVIDERS);
 
-    if (p.overlay) {
+    if (p.overlay && p.view === "context") {
+      this.handle.focus();
+    } else if (p.overlay) {
       this.handle.focus();
       const current = shared("agent.quotas") || {};
       const missing = PROVIDERS.filter(pr => !current[pr.id]?.snapshot);
@@ -103,6 +114,12 @@ export default class AgentQuota extends View {
     return t.dim;
   }
 
+  contextColorFor(level, t) {
+    if (level === "good") return t.done;
+    if (level === "warn") return t.working;
+    return t.blocked;
+  }
+
   hint() {
     const mac = window()?.platform === "macos";
     const mod = {
@@ -124,8 +141,36 @@ export default class AgentQuota extends View {
     const list = agents();
     const needs = list.filter(a => a.status === "blocked").length;
     const quotas = shared("agent.quotas") || {};
+    const ctx = resolveFocusedAgyContext(focused(), terminals(), list);
     const label = (icon, text) =>
       h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
+
+    const ctxPill = ctx
+      ? h_flex()
+          .id("agy-context-pill")
+          .h(20)
+          .px(7)
+          .gap(6)
+          .items_center()
+          .rounded(5)
+          .cursor_pointer()
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .hover(s => s.bg(t.hover))
+          .on_click(() => {
+            openOverlay({
+              mod: "agent-quota",
+              kind: "popup",
+              width: 430,
+              height: 460,
+              at: "pointer",
+              props: { view: "context", terminal: ctx.address }
+            });
+          })
+          .child(div().size(6).flex_none().rounded(3).bg(this.contextColorFor(ctx.level, t)))
+          .child(div().flex_none().font_medium().child(ctx.pillText))
+      : null;
 
     const pills = PROVIDERS.map(pr => {
       const entry = quotas[pr.id];
@@ -159,6 +204,8 @@ export default class AgentQuota extends View {
         .child(div().flex_none().font_medium().child(text));
     });
 
+    const rightPills = ctxPill ? [ctxPill, ...pills] : pills;
+
     return h_flex()
       .size_full()
       .px(14)
@@ -180,7 +227,7 @@ export default class AgentQuota extends View {
           .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`· ${needs} needs you`)))
       )
       .child(div().flex_1())
-      .child(h_flex().gap(6).items_center().children(pills))
+      .child(h_flex().gap(6).items_center().children(rightPills))
       .child(div().id("palette").cursor_pointer().text_color(t.dim).on_click(() => run("app.palette")).child(this.hint()));
   }
 
@@ -448,8 +495,207 @@ export default class AgentQuota extends View {
       .child(v_flex().max_h(360).overflow_y_scrollbar().p(12).gap(12).children(sections));
   }
 
+  renderContextPopup(p) {
+    const t = theme();
+    const ctx =
+      resolveAgyContextForTerminal(p.terminal, terminals(), agents()) ??
+      resolveFocusedAgyContext(focused(), terminals(), agents());
+
+    const root = v_flex()
+      .id("agy-context-popup")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          closeOverlay(p.overlay);
+          cx.stop_propagation();
+        }
+      })
+      .w_full()
+      .bg(t.popover)
+      .text_color(t.foreground);
+
+    const header = h_flex()
+      .h(38)
+      .flex_none()
+      .px(14)
+      .gap(8)
+      .items_center()
+      .border_b(1)
+      .border_color(t.border)
+      .child(div().size(8).flex_none().rounded(4).bg(ctx ? this.contextColorFor(ctx.level, t) : t.dim))
+      .child(div().flex_none().font_semibold().text_size(13).child("Session Context"))
+      .when(Boolean(ctx?.address || p.terminal), el =>
+        el.child(
+          div()
+            .flex_none()
+            .px(6)
+            .py(1)
+            .rounded(4)
+            .text_size(10)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .text_color(t.dim)
+            .child(ctx?.address || p.terminal)
+        )
+      )
+      .child(div().flex_1())
+      .child(
+        h_flex()
+          .id("context-close")
+          .flex_none()
+          .w(22)
+          .h(22)
+          .rounded(4)
+          .items_center()
+          .justify_center()
+          .cursor_pointer()
+          .text_color(t.muted)
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click(() => closeOverlay(p.overlay))
+          .child("✕")
+      );
+
+    if (!ctx) {
+      return root.child(header).child(
+        v_flex()
+          .flex_none()
+          .p(12)
+          .child(
+            v_flex()
+              .flex_none()
+              .h(72)
+              .rounded(8)
+              .bg(t.surface)
+              .border_1()
+              .border_color(t.border)
+              .items_center()
+              .justify_center()
+              .text_size(11)
+              .text_color(t.dim)
+              .child("No active Antigravity context for this terminal.")
+          )
+      );
+    }
+
+    const levelColor = this.contextColorFor(ctx.level, t);
+    const filled = Math.max(0, Math.min(100, Math.round(ctx.pct)));
+    const empty = 100 - filled;
+
+    const usageCard = v_flex()
+      .flex_none()
+      .gap(6)
+      .p(10)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .items_center()
+          .gap(6)
+          .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12).child(ctx.model || "Antigravity"))
+          .when(Boolean(ctx.effort), el =>
+            el.child(
+              div()
+                .flex_none()
+                .px(6)
+                .py(1)
+                .rounded(4)
+                .text_size(10)
+                .font_semibold()
+                .bg(t.popover)
+                .border_1()
+                .border_color(t.border)
+                .text_color(t.accent)
+                .child(ctx.effort.toUpperCase())
+            )
+          )
+          .when(ctx.over200k, el =>
+            el.child(
+              div()
+                .flex_none()
+                .px(6)
+                .py(1)
+                .rounded(4)
+                .text_size(10)
+                .font_semibold()
+                .bg(t.popover)
+                .border_1()
+                .border_color(t.blocked)
+                .text_color(t.blocked)
+                .child(">200k")
+            )
+          )
+      )
+      .when(Boolean(ctx.title), el =>
+        el.child(div().truncate().text_size(10.5).text_color(t.dim).child(ctx.title))
+      )
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .text_size(11)
+          .child(div().text_color(t.muted).child("Context Window Used"))
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(div().font_semibold().text_color(levelColor).child(`${ctx.pct}%`))
+              .when(ctx.size > 0, el =>
+                el.child(
+                  div()
+                    .text_size(10)
+                    .text_color(t.dim)
+                    .child(`· ${formatTokenCount(ctx.used)} / ${formatTokenCount(ctx.size)}`)
+                )
+              )
+          )
+      )
+      .child(
+        h_flex()
+          .h(6)
+          .w_full()
+          .rounded(3)
+          .bg(t.border)
+          .overflow_hidden()
+          .when(filled > 0, el => el.child(div().h_full().rounded(3).bg(levelColor).flex_grow(filled)))
+          .when(empty > 0, el => el.child(div().h_full().flex_grow(empty)))
+      );
+
+    const row = (labelText, valueText) =>
+      h_flex()
+        .justify_between()
+        .items_center()
+        .text_size(11)
+        .child(div().text_color(t.muted).child(labelText))
+        .child(div().font_medium().text_color(t.foreground).child(valueText));
+
+    const breakdownCard = v_flex()
+      .flex_none()
+      .gap(5)
+      .p(10)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(row("Current Input Tokens", ctx.in.toLocaleString()))
+      .child(row("Cache Read Tokens", ctx.cache.toLocaleString()))
+      .when(ctx.cacheCreate > 0, el => el.child(row("Cache Creation Tokens", ctx.cacheCreate.toLocaleString())))
+      .child(row("Current Output Tokens", ctx.out.toLocaleString()))
+      .child(row("Session Total (In / Out)", `${formatTokenCount(ctx.totIn)} / ${formatTokenCount(ctx.totOut)}`))
+      .when(ctx.cost !== null, el => el.child(row("Estimated Cost", `$${ctx.cost.toFixed(4)}`)));
+
+    return root
+      .child(header)
+      .child(v_flex().max_h(360).overflow_y_scrollbar().p(12).gap(10).child(usageCard).child(breakdownCard));
+  }
+
   render() {
     const p = props() ?? {};
+    if (p.overlay && p.view === "context") {
+      return this.renderContextPopup(p);
+    }
     if (p.overlay) {
       return this.renderPopup(p);
     }

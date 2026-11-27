@@ -1,6 +1,6 @@
 # Agent Quota Hub
 
-A dual-role status bar and popup hub mod (`mods/agent-quota`) that displays live remaining quota pills for **Antigravity (`agy`)** and **OpenAI Codex (`codex`)** in the bottom status bar and opens a tabbed multi-provider Quota Hub popup (`All | AGY | Codex`) with GPU progress bars, reset countdowns, and account badges.
+A dual-role status bar and popup hub mod (`mods/agent-quota`) that displays live remaining quota pills for **Antigravity (`agy`)** and **OpenAI Codex (`codex`)** plus the focused Antigravity session's live **context window pill** (`Ctx 14% · 84k/1M`) in the bottom status bar, and opens either the **Session Context** breakdown popup or the tabbed multi-provider **Quota Hub** popup (`All | AGY | Codex`) with GPU progress bars, reset countdowns, and account badges.
 
 ![Agent Quota Hub](preview.png)
 
@@ -10,9 +10,14 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
 
 - **Status bar (`28px` high, `14px` horizontal padding, `t.chrome` background, `1px` top border in `t.border`, `11.8px` text in `t.muted`):**
   - Left: active machine icon (`server.svg` or `monitor.svg`, `13px`) + machine name (`"This computer"` or remote host), git branch icon (`branch.svg`) + branch name, and agent count (`6px` dot + `"N agents"`, plus `"· M needs you"` in `t.blocked` when any agent is blocked).
-  - Right: a horizontal strip of compact provider pills (`20px` high, `7px` horizontal padding, `6px` gap, `5px` radius, `t.surface` fill, `1px` `t.border` border) followed by the palette shortcut hint (`Ctrl+Shift+P  commands` in `t.dim`):
+  - Right: a horizontal strip of compact pills (`20px` high, `7px` horizontal padding, `6px` gap, `5px` radius, `t.surface` fill, `1px` `t.border` border) followed by the palette shortcut hint (`Ctrl+Shift+P  commands` in `t.dim`):
+    - Optional focused Antigravity Session Context pill (shown only when the focused terminal is actively running `agy` and has a valid `agy.ctx` label): `6px` status dot + `Ctx 14% · 84k/1M` (click opens the Session Context popup).
     - Antigravity pill: `6px` status dot + `AGY G:93/61% · 3P:100/51%` (showing 5-hour / weekly remaining percentages for Gemini and Claude/GPT groups, collapsing `100/100%` to `100%`).
     - Codex pill: `6px` status dot + `Codex 100/88%` (showing 5-hour / weekly remaining percentages).
+- **Session Context popup (`kind: "popup"`, `430px` wide, up to `460px` intrinsic height, `t.popover` background):**
+  - Header (`38px` high): colored status dot, `"Session Context"` (`13px` semibold), terminal address badge (`10px`, `t.dim`), and `"✕"` close button (`22×22px`).
+  - Usage card (`t.surface`, `8px` radius): active model name + effort/`>200k` badges, conversation title subtitle, `"Context Window Used"` percentage + `used / size` token counts, and a `6px` proportional progress bar.
+  - Breakdown card (`t.surface`, `8px` radius): current input, cache read, optional cache creation, current output, cumulative session input/output totals, and optional estimated USD cost.
 - **Quota Hub popup (`kind: "popup"`, `430px` wide, up to `460px` intrinsic height, `t.popover` background, `t.foreground` text):**
   - **Header (`38px` high, `14px` horizontal padding, `1px` bottom border):** `8px` accent dot (`t.accent`), `"Agent Quotas"` (`13px` semibold), `"↻ Refresh"` button (`11px`, `5px` radius, `t.selected`), and `"✕"` close button (`22×22px`).
   - **Tab bar (`34px` high, `12px` horizontal padding, `6px` gap, `1px` bottom border):** segmented pills for `All`, `● AGY`, and `● Codex` (`22px` high, `9px` horizontal padding, `5px` radius, `11px` text, `t.selected` when active).
@@ -27,6 +32,14 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
   - `20% – 50%` remaining (`"warn"`): amber (`t.working`).
   - `< 20%` remaining or spend/usage limit reached (`"low"`): red (`t.blocked`).
   - While loading with no prior snapshot: amber dot + `"AGY …"` / `"Codex …"`. On error with no prior snapshot: red dot + `"AGY –"` / `"Codex –"`.
+- **Used-context color semantics (Session Context pill & popup):**
+  - `< 50%` used (`"good"`): green (`t.done`).
+  - `50% – 74.9%` used (`"warn"`): amber (`t.working`).
+  - `>= 75%` used (`"low"`): red (`t.blocked`).
+- **Push-based Session Context via `herdr-core` labels (zero mod polling):**
+  - Antigravity CLI's `"title"` hook runs `node "<path>/herdr-ctx.mjs"` on state changes, piping live session JSON to `stdin`.
+  - `herdr-ctx.mjs` extracts compact context metrics, compares against a per-terminal cache file in `os.tmpdir()` (`herdr-agy-ctx-<id>.json`), and runs `hc label <HC_TERMINAL_ID> agy.ctx=<json>` only when changed, while printing a clean plain-text terminal title to `stdout`.
+  - `herdr-app` pushes `terminals()` label updates reactively; `resolveFocusedAgyContext` resolves `focused().shown ?? focused().terminal` (both local and remote machines) and guards against stale labels once `agy` exits back to a shell.
 - **Parallel zero-token polling:**
   - Status bar instance polls all registered providers concurrently (`Promise.allSettled`) on startup and every `180,000ms` (3 minutes), storing normalized state in `shared("agent.quotas")`.
   - If a refresh fails after a valid snapshot was already fetched, `mergeProviderResult` keeps the previous `snapshot` on screen while recording `status: "error"` and showing a subtle warning line in the popup.
@@ -36,8 +49,8 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
 
 ## Built from
 
-- **One self-opening mod**, `mods/agent-quota/`, with `mod.json` (`{ "place": "none", "overlay": { "kind": "popup", "width": 430, "height": 460 } }`), `main.js`, `helpers.js`, `helpers.test.js`, and `providers/` (`index.js`, `agy.js`, `codex.js`).
-- **Dual-role rendering in `main.js`:** Checks `Boolean(props()?.overlay)`. When false, renders the status bar block (`"id": "status"` in the layout); when true, renders the popup overlay. Putting both roles in one mod avoids cross-mod relative imports rejected by Herdr's per-mod directory sandbox.
+- **One self-opening mod**, `mods/agent-quota/`, with `mod.json` (`{ "place": "none", "overlay": { "kind": "popup", "width": 430, "height": 460 } }`), `main.js`, `helpers.js`, `helpers.test.js`, `herdr-ctx.mjs` (bridge script installed for `agy`'s `title` hook), and `providers/` (`index.js`, `agy.js`, `codex.js`).
+- **Dual-role rendering in `main.js`:** Checks `Boolean(props()?.overlay)` (and `props()?.view === "context"` for the Session Context popup). When false, renders the status bar block (`"id": "status"` in the layout); when true, renders the requested popup overlay. Putting all roles in one mod avoids cross-mod relative imports rejected by Herdr's per-mod directory sandbox.
 - **Provider 1 — Antigravity (`providers/agy.js`):**
   - Runs `exec("node", ["-e", AGY_USAGE_SCRIPT], { timeout: 15000 })`, which spawns `agy -p /usage --output-format json` (`0` tokens, `num_turns: 0`) via `spawnSync` with `env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }` and `windowsHide: true`.
   - Parses `command.data.groups` (`remaining_fraction` `0..1` and ISO `reset_time`).
@@ -46,17 +59,101 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
   - Converts Codex's `usedPercent` (`0..100` used) to **remaining** fraction `(100 - usedPercent) / 100`, converts Unix-second `resetsAt` to ISO 8601 UTC strings, sorts the `"codex"` limit first, and extracts `planType` (`PLUS`, `PRO`), `rateLimitResetCredits.availableCount` (`2 resets`), credit balances, and `LIMIT REACHED` badges.
 - **Adding future harnesses (Claude Code, OpenCode, etc.):** Create `mods/agent-quota/providers/<id>.js` exporting `{ id, name, shortLabel, fetchRaw, parse }` and append it to `PROVIDERS` in `providers/index.js`.
 
+### Session Context Helper Setup (Windows & Linux)
+
+To stream the focused `agy` session's context window into the status bar, install `herdr-ctx.mjs` and wire it into `agy`'s `"title"` hook on every host (local and remote SSH machines) where you run `agy`:
+
+#### Windows
+
+1. Copy the helper script to your Antigravity CLI config folder:
+
+   ```powershell
+   Copy-Item -Force .\mods\agent-quota\herdr-ctx.mjs "$HOME\.gemini\antigravity-cli\herdr-ctx.mjs"
+   ```
+
+2. Add `"title"` to `%USERPROFILE%\.gemini\antigravity-cli\settings.json` using an **unquoted** absolute path:
+
+   ```json
+   {
+     "title": {
+       "type": "command",
+       "command": "node C:\\Users\\<user>\\.gemini\\antigravity-cli\\herdr-ctx.mjs",
+       "enabled": true
+     }
+   }
+   ```
+
+   - Do **not** wrap the script path in inner double quotes (`node "C:\..."`)—`agy` executes the command via `cmd /c` with Go escaping, turning inner `"` into literal `\"` and failing with `MODULE_NOT_FOUND`.
+   - Do **not** use `node ~/.gemini/...`—`agy` only expands a **leading** `~`, and neither `cmd /c` nor `node` expands `~`.
+   - If your `%USERPROFILE%` path contains spaces, create `%USERPROFILE%\.gemini\antigravity-cli\herdr-ctx.cmd` containing `@node "%~dp0herdr-ctx.mjs"` and set `"command": "~/.gemini/antigravity-cli/herdr-ctx.cmd"` (leading `~` is expanded by `agy`).
+
+3. Smoke-test via `cmd /c` (with `HC_TERMINAL_ID` cleared so no live label is overwritten):
+
+   ```powershell
+   $env:HC_TERMINAL_ID = ""; '{"product":"antigravity","conversation_title":"Startup Check","context_window":null}' | cmd /c "node $HOME\.gemini\antigravity-cli\herdr-ctx.mjs"
+   ```
+
+#### Linux (local & remote SSH hosts)
+
+1. Copy `herdr-ctx.mjs` with LF (`\n`) line endings to `~/.gemini/antigravity-cli/herdr-ctx.mjs` (or push from a Windows host to a remote Herdr machine via `hc file write`):
+
+   ```powershell
+   # From Windows to a remote Linux Herdr host:
+   ([IO.File]::ReadAllText(".\mods\agent-quota\herdr-ctx.mjs") -replace "`r`n", "`n").TrimEnd("`n") |
+     hc file write --on <machine> /home/<user>/.gemini/antigravity-cli/herdr-ctx.mjs
+   ```
+
+2. Check whether `node` and `hc` are on `/bin/sh`'s default `PATH` (because `agy` executes `"title"` with `/bin/sh -c`, not an interactive login shell, so `~/.bashrc` / `~/.zshrc` `nvm` initialization is **not** loaded):
+
+   ```sh
+   sh -c 'command -v node; command -v hc'
+   ```
+
+   - **System `node` on `/bin/sh` `PATH`:**
+
+     ```json
+     {
+       "title": {
+         "type": "command",
+         "command": "node /home/<user>/.gemini/antigravity-cli/herdr-ctx.mjs",
+         "enabled": true
+       }
+     }
+     ```
+
+   - **`nvm` / `fnm` / `volta` / `mise` `node` (not on `/bin/sh` `PATH`):** point `"command"` directly at the resolved `node` binary, for example:
+
+     ```json
+     {
+       "title": {
+         "type": "command",
+         "command": "/home/<user>/.nvm/versions/node/v22.x.x/bin/node /home/<user>/.gemini/antigravity-cli/herdr-ctx.mjs",
+         "enabled": true
+       }
+     }
+     ```
+
+3. Smoke-test under `/bin/sh -c`:
+
+   ```sh
+   printf '%s\n' '{"product":"antigravity","conversation_title":"Remote Check","context_window":null}' | \
+     HC_TERMINAL_ID="" sh -c '/home/<user>/.nvm/versions/node/v22.x.x/bin/node /home/<user>/.gemini/antigravity-cli/herdr-ctx.mjs'
+   ```
+
+Start a new (or restart an existing) `agy` session on that host so `agy` loads the updated `"title"` setting.
+
 ## Watch out
 
 - Never use `.size_full()` on the popup root or `.flex_1().min_h(0)` on the popup body inside a `kind: "popup"` overlay—Herdr sizes popups to their content's intrinsic height, so flex-1 children collapse to `0px`. Use `.w_full()` on the root, `.max_h(360).overflow_y_scrollbar()` on the body, and `.flex_none()` on every header item and card.
 - Herdr draws the outer border and shadow on `kind: "popup"` overlays; do not put `.border_1()` on the popup root or it will draw a double border.
 - Codex reports `usedPercent` (used), whereas Antigravity reports `remaining_fraction` (remaining). Always normalize to remaining quota so `100%` means full quota available across every provider.
 - Herdr's `exec(cmd, args, opts)` accepts `{ cwd, on, timeout }` and does not pass custom `env` overrides. Wrap `agy -p /usage --output-format json` in `node -e` (`spawnSync` with `AGY_CLI_DISABLE_AUTO_UPDATE: 'true'` and `windowsHide: true`); otherwise, on Windows 11, `agy` spawns a `DETACHED_PROCESS` `--bg-updater` every 15 minutes whose child `agy --version` lacks `CREATE_NO_WINDOW` and briefly flashes a visible Windows Terminal window.
-- Disclose to the user before installing that this mod runs `node -e ...` (`agy -p /usage --output-format json` and `codex app-server`) every 3 minutes via `exec()`.
+- Disclose to the user before installing that this mod runs `node -e ...` (`agy -p /usage --output-format json` and `codex app-server`) every 3 minutes via `exec()`, and that `herdr-ctx.mjs` invokes `hc label` on `agy` state changes when `"title"` is configured.
+- On Windows, `agy` runs `"title"` commands via `cmd /c` with Go escaping (so avoid inner double quotes and non-leading `~` paths). On Linux, `agy` runs `"title"` via `/bin/sh -c` without sourcing shell profiles, so version-managed `node` installs (`nvm`, `fnm`, `mise`, `volta`) must use the full path to the `node` binary as shown in **Session Context Helper Setup** above.
 
 ## Done when
 
-- `node --test mods/agent-quota/helpers.test.js` passes all 6 unit tests (remaining clamping, `AGY` pill formatting, `Codex` `usedPercent` → remaining conversion, epoch-second `resetsAt` conversion, multi-limit key ordering, `spendControlReached` level zeroing, and transient error snapshot preservation).
+- `node --test mods/agent-quota/helpers.test.js` passes all unit tests (remaining clamping, `AGY` pill formatting, `Codex` `usedPercent` → remaining conversion, epoch-second `resetsAt` conversion, multi-limit key ordering, `spendControlReached` level zeroing, transient error snapshot preservation, token count formatting, `agy.ctx` label parsing, stale-label guarding, and `herdr-ctx.mjs` cache/label syncing).
 - `herdr-app check mods/agent-quota` exits `0`.
-- Replacing `"mod": "workspace-status"` with `"mod": "agent-quota"` in the layout's `"id": "status"` block renders both `AGY` and `Codex` pills on the status bar with zero errors in `herdr-app status`.
-- Clicking either status bar pill opens the popup on that provider's tab with accurate progress bars, badges, and countdowns, and `Escape` or `✕` closes it cleanly.
+- Replacing `"mod": "workspace-status"` with `"mod": "agent-quota"` in the layout's `"id": "status"` block renders both `AGY` and `Codex` pills (plus the `Ctx` pill when an `agy` session with `agy.ctx` is focused) on the status bar with zero errors in `herdr-app status`.
+- Clicking the `Ctx` pill or either quota pill opens its popup cleanly, and `Escape` or `✕` closes it cleanly.

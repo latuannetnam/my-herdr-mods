@@ -5,11 +5,20 @@ import {
   getQuotaLevel,
   formatCountdown,
   mergeProviderResult,
-  resolveActiveTab
+  resolveActiveTab,
+  formatTokenCount,
+  getContextLevel,
+  parseAgyContextLabel,
+  resolveAgyContextForTerminal,
+  resolveFocusedAgyContext
 } from "./helpers.js";
 import { parseAgyQuota, agyProvider, AGY_USAGE_SCRIPT } from "./providers/agy.js";
 import { parseCodexQuota, codexProvider, CODEX_RPC_SCRIPT } from "./providers/codex.js";
 import { PROVIDERS } from "./providers/index.js";
+import { extractContextLabel, formatWindowTitle, syncTerminalLabel } from "./herdr-ctx.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 test("clampRemaining, getQuotaLevel, formatCountdown, and resolveActiveTab", () => {
   assert.equal(clampRemaining(1.4), 1);
@@ -193,4 +202,209 @@ test("parseCodexQuota prioritizes codex limitId for pillText, zeroes level on sp
 
   assert.ok(CODEX_RPC_SCRIPT.includes("taskkill"));
   assert.ok(CODEX_RPC_SCRIPT.includes("() => cleanup(0)"));
+});
+
+test("formatTokenCount and getContextLevel format token counts and thresholds", () => {
+  assert.equal(formatTokenCount(0), "0");
+  assert.equal(formatTokenCount(-10), "0");
+  assert.equal(formatTokenCount(842), "842");
+  assert.equal(formatTokenCount(1500), "1.5k");
+  assert.equal(formatTokenCount(2000), "2k");
+  assert.equal(formatTokenCount(84239), "84k");
+  assert.equal(formatTokenCount(200000), "200k");
+  assert.equal(formatTokenCount(1048576), "1M");
+  assert.equal(formatTokenCount(1500000), "1.5M");
+
+  assert.equal(getContextLevel(0), "good");
+  assert.equal(getContextLevel(49.9), "good");
+  assert.equal(getContextLevel(50), "warn");
+  assert.equal(getContextLevel(74.9), "warn");
+  assert.equal(getContextLevel(75), "low");
+  assert.equal(getContextLevel(100), "low");
+  assert.equal(getContextLevel(NaN), "low");
+});
+
+test("parseAgyContextLabel parses compact JSON labels and handles edge cases", () => {
+  const valid = parseAgyContextLabel(
+    JSON.stringify({
+      pct: 14.2,
+      used: 84239,
+      size: 1048576,
+      in: 63382,
+      cache: 20857,
+      cacheCreate: 0,
+      out: 346,
+      totIn: 88244,
+      totOut: 61074,
+      model: "Gemini 4 Neon (High)",
+      effort: "high",
+      cid: "d2d2b39c",
+      title: "Session Title",
+      cost: 0.4213,
+      over200k: false
+    })
+  );
+  assert.ok(valid);
+  assert.equal(valid.pct, 14.2);
+  assert.equal(valid.pctRounded, 14);
+  assert.equal(valid.level, "good");
+  assert.equal(valid.pillText, "Ctx 14% · 84k/1M");
+  assert.equal(valid.cost, 0.4213);
+
+  const fresh = parseAgyContextLabel(JSON.stringify({ pct: 0, used: 0, size: 1048576 }));
+  assert.ok(fresh);
+  assert.equal(fresh.pillText, "Ctx 0% · 0/1M");
+
+  const unknownSize = parseAgyContextLabel(JSON.stringify({ pct: 18, used: 0, size: 0 }));
+  assert.ok(unknownSize);
+  assert.equal(unknownSize.pillText, "Ctx 18%");
+
+  const clamped = parseAgyContextLabel(JSON.stringify({ pct: 120.5, used: 2000000, size: 1048576 }));
+  assert.ok(clamped);
+  assert.equal(clamped.pct, 100);
+  assert.equal(clamped.level, "low");
+
+  assert.equal(parseAgyContextLabel(null), null);
+  assert.equal(parseAgyContextLabel(""), null);
+  assert.equal(parseAgyContextLabel("not-json"), null);
+  assert.equal(parseAgyContextLabel(JSON.stringify({ model: "x" })), null);
+});
+
+test("resolveFocusedAgyContext & resolveAgyContextForTerminal handle local, remote, shown, and stale guards", () => {
+  const validLabel = JSON.stringify({ pct: 25, used: 262144, size: 1048576, model: "Gemini 4 Neon" });
+  const terms = [
+    {
+      address: "t13",
+      state: "live",
+      program: { key: "antigravity" },
+      labels: { "agy.ctx": validLabel }
+    },
+    {
+      address: "remote-box/t1",
+      state: "live",
+      report: { app: "antigravity" },
+      labels: { "agy.ctx": validLabel }
+    },
+    {
+      address: "t14",
+      state: "live",
+      program: { key: "pwsh" },
+      foreground: { name: "pwsh.exe" },
+      labels: { "agy.ctx": validLabel }
+    },
+    {
+      address: "t15",
+      state: "finished",
+      program: { key: "antigravity" },
+      labels: { "agy.ctx": validLabel }
+    },
+    {
+      address: "t16",
+      state: "live",
+      program: { key: "antigravity" },
+      labels: {}
+    }
+  ];
+  const agentList = [{ address: "t13", app: "antigravity" }];
+
+  const localCtx = resolveFocusedAgyContext({ terminal: "t13" }, terms, agentList);
+  assert.ok(localCtx);
+  assert.equal(localCtx.address, "t13");
+  assert.equal(localCtx.pillText, "Ctx 25% · 262k/1M");
+
+  const remoteCtx = resolveFocusedAgyContext({ terminal: "remote-box/t1" }, terms, agentList);
+  assert.ok(remoteCtx);
+  assert.equal(remoteCtx.address, "remote-box/t1");
+
+  const shownCtx = resolveFocusedAgyContext({ terminal: "t14", shown: "t13" }, terms, agentList);
+  assert.ok(shownCtx);
+  assert.equal(shownCtx.address, "t13");
+
+  assert.equal(resolveFocusedAgyContext({ terminal: "t14" }, terms, agentList), null);
+  assert.equal(resolveAgyContextForTerminal("t15", terms, agentList), null);
+  assert.equal(resolveAgyContextForTerminal("t16", terms, agentList), null);
+});
+
+test("herdr-ctx.mjs extracts context labels, formats window titles, and caches hc label calls", () => {
+  const samplePayload = {
+    cwd: "C:\\Users\\demo\\.config\\herdr-app",
+    conversation_id: "d2d2b39c-8d0c-47f7-bc79-5d92cb25ed34",
+    conversation_title: "Research context\nbar",
+    model: { id: "gemini-4-neon-high", display_name: "Gemini 4 Neon (High)", effort: "high" },
+    workspace: { current_dir: "C:\\Users\\demo\\.config\\herdr-app" },
+    context_window: {
+      total_input_tokens: 88244,
+      total_output_tokens: 61074,
+      context_window_size: 1048576,
+      used_percentage: 14.24,
+      current_usage: {
+        input_tokens: 63382,
+        output_tokens: 346,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 20857
+      }
+    },
+    exceeds_200k_tokens: false,
+    cost: { total_usd: 0.42131 }
+  };
+
+  const extracted = extractContextLabel(samplePayload);
+  assert.ok(extracted);
+  assert.equal(extracted.pct, 14.2);
+  assert.equal(extracted.used, 84239);
+  assert.equal(extracted.size, 1048576);
+  assert.equal(extracted.in, 63382);
+  assert.equal(extracted.cache, 20857);
+  assert.equal(extracted.out, 346);
+  assert.equal(extracted.totIn, 88244);
+  assert.equal(extracted.totOut, 61074);
+  assert.equal(extracted.model, "Gemini 4 Neon (High)");
+  assert.equal(extracted.effort, "high");
+  assert.equal(extracted.title, "Research context bar");
+  assert.equal(extracted.cost, 0.4213);
+  assert.equal(extracted.over200k, false);
+
+  assert.equal(extractContextLabel(null), null);
+  assert.equal(extractContextLabel({}), null);
+
+  const preFirstTurn = extractContextLabel({
+    product: "antigravity",
+    model: { display_name: "Orchestrator (Neon)" },
+    context_window: null
+  });
+  assert.ok(preFirstTurn);
+  assert.equal(preFirstTurn.pct, 0);
+  assert.equal(preFirstTurn.used, 0);
+  assert.equal(preFirstTurn.size, 0);
+  assert.equal(preFirstTurn.model, "Orchestrator (Neon)");
+
+  assert.equal(formatWindowTitle(samplePayload), "Research context bar");
+  assert.equal(formatWindowTitle({ cwd: "C:\\Users\\demo\\my-proj\\" }), "my-proj");
+  assert.equal(formatWindowTitle({}), "Antigravity");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ctx-test-"));
+  try {
+    const calls = [];
+    const fakeSpawn = (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      return { status: 0 };
+    };
+    const encoded = JSON.stringify(extracted);
+    assert.equal(syncTerminalLabel("t13", encoded, { cacheDir: tmpDir, spawnFn: fakeSpawn }), true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].cmd, "hc");
+    assert.deepEqual(calls[0].args, ["label", "t13", `agy.ctx=${encoded}`]);
+    assert.equal(calls[0].opts.windowsHide, true);
+
+    // Identical payload hits cache and skips hc label
+    assert.equal(syncTerminalLabel("t13", encoded, { cacheDir: tmpDir, spawnFn: fakeSpawn }), false);
+    assert.equal(calls.length, 1);
+
+    // Changed payload updates label again
+    const encoded2 = JSON.stringify({ ...extracted, pct: 15.0 });
+    assert.equal(syncTerminalLabel("t13", encoded2, { cacheDir: tmpDir, spawnFn: fakeSpawn }), true);
+    assert.equal(calls.length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
