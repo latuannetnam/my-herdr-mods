@@ -10,6 +10,7 @@ import {
   window,
   keys,
   exec,
+  checking,
   shared,
   setShared,
   openOverlay,
@@ -17,8 +18,10 @@ import {
   props
 } from "herdr";
 import { PROVIDERS } from "./providers/index.js";
+import { applyLiveAgyUpdates } from "./providers/agy.js";
 import {
   formatCountdown,
+  formatExecError,
   formatTokenCount,
   mergeProviderResult,
   resolveActiveTab,
@@ -33,6 +36,10 @@ export default class AgentQuota extends View {
     const p = initialProps ?? props() ?? {};
     this.lastPropTab = p.tab;
     this.activeTab = resolveActiveTab(p.tab, PROVIDERS);
+
+    if (typeof checking === "function" && checking()) {
+      return;
+    }
 
     if (p.overlay && p.view === "context") {
       this.handle.focus();
@@ -84,8 +91,7 @@ export default class AgentQuota extends View {
                 outcome = { ok: false, error: `Invalid quota response from ${pr.id}` };
               }
             } else {
-              const msg = (r.stderr || "").trim();
-              outcome = { ok: false, error: msg || `${pr.id} exited with code ${r.code}` };
+              outcome = { ok: false, error: formatExecError(r, pr.id) };
             }
           } catch (e) {
             outcome = { ok: false, error: String(e?.message || e) };
@@ -102,11 +108,23 @@ export default class AgentQuota extends View {
     });
   }
 
+  effectiveEntry(pr, quotas, terminalList, agentList, nowMs) {
+    const entry = quotas[pr.id];
+    if (pr.id === "agy" && entry?.snapshot) {
+      return {
+        ...entry,
+        snapshot: applyLiveAgyUpdates(entry.snapshot, terminalList, agentList, nowMs)
+      };
+    }
+    return entry;
+  }
+
   dotColorFor(entry, pr, t) {
     const snap = entry?.snapshot;
     if (snap) {
       if (snap.level === "good") return t.done;
       if (snap.level === "warn") return t.working;
+      if (snap.level === "disabled") return t.dim;
       return t.blocked;
     }
     if (this.inFlight.has(pr.id) || entry?.status === "loading") return t.working;
@@ -139,9 +157,11 @@ export default class AgentQuota extends View {
     const t = theme();
     const space = spaces().find(s => s.active);
     const list = agents();
-    const needs = list.filter(a => a.status === "blocked").length;
+    const terminalList = terminals();
+    const now = Date.now();
     const quotas = shared("agent.quotas") || {};
-    const ctx = resolveFocusedAgyContext(focused(), terminals(), list);
+    const needs = list.filter(a => a.status === "blocked").length;
+    const ctx = resolveFocusedAgyContext(focused(), terminalList, list);
     const label = (icon, text) =>
       h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
 
@@ -173,7 +193,7 @@ export default class AgentQuota extends View {
       : null;
 
     const pills = PROVIDERS.map(pr => {
-      const entry = quotas[pr.id];
+      const entry = this.effectiveEntry(pr, quotas, terminalList, list, now);
       const dotColor = this.dotColorFor(entry, pr, t);
       const loading = this.inFlight.has(pr.id) || entry?.status === "loading";
       const text = entry?.snapshot?.pillText ?? (loading ? `${pr.shortLabel} …` : `${pr.shortLabel} –`);
@@ -234,6 +254,8 @@ export default class AgentQuota extends View {
   renderPopup(p) {
     const t = theme();
     const quotas = shared("agent.quotas") || {};
+    const terminalList = terminals();
+    const agentList = agents();
     const now = Date.now();
 
     if (p.tab && p.tab !== this.lastPropTab) {
@@ -332,10 +354,14 @@ export default class AgentQuota extends View {
       .border_b(1)
       .border_color(t.border)
       .child(makeTab("all", "All", null))
-      .children(PROVIDERS.map(pr => makeTab(pr.id, pr.shortLabel, this.dotColorFor(quotas[pr.id], pr, t))));
+      .children(
+        PROVIDERS.map(pr =>
+          makeTab(pr.id, pr.shortLabel, this.dotColorFor(this.effectiveEntry(pr, quotas, terminalList, agentList, now), pr, t))
+        )
+      );
 
     const sections = visibleProviders.map(pr => {
-      const entry = quotas[pr.id];
+      const entry = this.effectiveEntry(pr, quotas, terminalList, agentList, now);
       const snap = entry?.snapshot;
       const dotColor = this.dotColorFor(entry, pr, t);
 
@@ -432,8 +458,23 @@ export default class AgentQuota extends View {
       }
 
       return section.children(
-        snap.groups.map(group =>
-          v_flex()
+        snap.groups.map(group => {
+          const inlineSubtitle = Boolean(group.subtitle && group.subtitle.length <= 24);
+          const groupHeader =
+            group.subtitle && !inlineSubtitle
+              ? v_flex()
+                  .gap(2)
+                  .child(div().font_semibold().text_size(12).child(group.name))
+                  .child(div().text_size(10).text_color(t.dim).child(group.subtitle))
+              : h_flex()
+                  .items_center()
+                  .justify_between()
+                  .child(div().font_semibold().text_size(12).child(group.name))
+                  .when(Boolean(group.subtitle), el =>
+                    el.child(div().text_size(10).text_color(t.dim).child(group.subtitle))
+                  );
+
+          return v_flex()
             .flex_none()
             .gap(6)
             .p(10)
@@ -441,15 +482,24 @@ export default class AgentQuota extends View {
             .bg(t.surface)
             .border_1()
             .border_color(t.border)
-            .child(
-              h_flex()
-                .items_center()
-                .justify_between()
-                .child(div().font_semibold().text_size(12).child(group.name))
-                .when(Boolean(group.subtitle), el => el.child(div().text_size(10).text_color(t.dim).child(group.subtitle)))
-            )
+            .child(groupHeader)
             .children(
               group.buckets.map(bucket => {
+                if (bucket.disabled) {
+                  return v_flex()
+                    .flex_none()
+                    .gap(4)
+                    .my(2)
+                    .child(
+                      h_flex()
+                        .justify_between()
+                        .items_center()
+                        .text_size(11)
+                        .child(div().text_color(t.muted).child(bucket.name))
+                        .child(div().text_size(10).text_color(t.dim).child("Disabled"))
+                    );
+                }
+
                 const levelColor = bucket.level === "good" ? t.done : bucket.level === "warn" ? t.working : t.blocked;
                 const filled = Math.max(0, Math.min(100, bucket.percentage));
                 const empty = 100 - filled;
@@ -484,8 +534,8 @@ export default class AgentQuota extends View {
                       .when(empty > 0, el => el.child(div().h_full().flex_grow(empty)))
                   );
               })
-            )
-        )
+            );
+        })
       );
     });
 

@@ -63,6 +63,19 @@ export function resolveActiveTab(requestedTab, providers) {
   return providers.some(p => p.id === requestedTab) ? requestedTab : "all";
 }
 
+export function formatExecError(result, providerId) {
+  const pickLine = text => {
+    if (typeof text !== "string") return "";
+    const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    return lines[0] || "";
+  };
+  const msg = pickLine(result?.stderr) || pickLine(result?.stdout);
+  if (msg) {
+    return msg.length > 180 ? `${msg.slice(0, 179)}…` : msg;
+  }
+  return `${providerId} exited with code ${result?.code}`;
+}
+
 export function formatTokenCount(n) {
   const num = Number(n);
   if (!Number.isFinite(num) || num <= 0) return "0";
@@ -107,6 +120,33 @@ export function parseAgyContextLabel(rawLabel) {
       ? `Ctx ${pctRounded}% · ${formatTokenCount(used)}/${formatTokenCount(size)}`
       : `Ctx ${pctRounded}%`;
 
+  let q = null;
+  if (parsed.q && typeof parsed.q === "object" && !Array.isArray(parsed.q)) {
+    const sanitized = {};
+    for (const [id, v] of Object.entries(parsed.q)) {
+      if (!id || !v || typeof v !== "object") continue;
+      if (v.d) {
+        sanitized[id] = { disabled: true };
+      } else if (v.f !== null && v.f !== undefined && Number.isFinite(Number(v.f))) {
+        const resetMs = typeof v.r === "string" ? Date.parse(v.r) : NaN;
+        sanitized[id] = {
+          disabled: false,
+          fraction: clampRemaining(v.f),
+          resetTime: Number.isFinite(resetMs) && resetMs > 0 ? v.r : null
+        };
+      }
+    }
+    if (Object.keys(sanitized).length > 0) {
+      q = sanitized;
+    }
+  }
+
+  const tier = typeof parsed.tier === "string" ? parsed.tier.trim() : "";
+  const qts =
+    typeof parsed.qts === "number" && Number.isFinite(parsed.qts) && parsed.qts > 0
+      ? parsed.qts
+      : null;
+
   return {
     pct,
     pctRounded,
@@ -124,26 +164,31 @@ export function parseAgyContextLabel(rawLabel) {
     title: typeof parsed.title === "string" ? parsed.title : "",
     cost: typeof parsed.cost === "number" && Number.isFinite(parsed.cost) ? parsed.cost : null,
     over200k: Boolean(parsed.over200k),
+    tier,
+    q,
+    qts,
     level,
     pillText
   };
 }
 
+export function isLiveAgyTerminal(term, agentList) {
+  if (!term || term.state === "finished") return false;
+  const agent = (agentList || []).find(a => a.address === term.address);
+  return Boolean(
+    agent?.app === "antigravity" ||
+      agent?.program?.key === "antigravity" ||
+      term.report?.app === "antigravity" ||
+      term.status?.app === "antigravity" ||
+      term.program?.key === "antigravity" ||
+      /^agy(\.exe)?$/i.test(term.foreground?.name ?? "")
+  );
+}
+
 export function resolveAgyContextForTerminal(address, terminalList, agentList) {
   if (!address) return null;
   const term = (terminalList || []).find(t => t.address === address);
-  if (!term || term.state === "finished") return null;
-
-  const agent = (agentList || []).find(a => a.address === address);
-  const isAgy =
-    agent?.app === "antigravity" ||
-    agent?.program?.key === "antigravity" ||
-    term.report?.app === "antigravity" ||
-    term.status?.app === "antigravity" ||
-    term.program?.key === "antigravity" ||
-    /^agy(\.exe)?$/i.test(term.foreground?.name ?? "");
-
-  if (!isAgy) return null;
+  if (!isLiveAgyTerminal(term, agentList)) return null;
 
   const parsed = parseAgyContextLabel(term.labels?.["agy.ctx"]);
   if (!parsed) return null;

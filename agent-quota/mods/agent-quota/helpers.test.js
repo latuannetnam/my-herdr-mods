@@ -4,6 +4,7 @@ import {
   clampRemaining,
   getQuotaLevel,
   formatCountdown,
+  formatExecError,
   mergeProviderResult,
   resolveActiveTab,
   formatTokenCount,
@@ -12,10 +13,10 @@ import {
   resolveAgyContextForTerminal,
   resolveFocusedAgyContext
 } from "./helpers.js";
-import { parseAgyQuota, agyProvider, AGY_USAGE_SCRIPT } from "./providers/agy.js";
+import { parseAgyQuota, applyLiveAgyUpdates, agyProvider, AGY_USAGE_SCRIPT } from "./providers/agy.js";
 import { parseCodexQuota, codexProvider, CODEX_RPC_SCRIPT } from "./providers/codex.js";
 import { PROVIDERS } from "./providers/index.js";
-import { extractContextLabel, formatWindowTitle, syncTerminalLabel } from "./herdr-ctx.mjs";
+import { extractContextLabel, formatWindowTitle, stampQuotaTimestamp, syncTerminalLabel } from "./herdr-ctx.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -407,4 +408,192 @@ test("herdr-ctx.mjs extracts context labels, formats window titles, and caches h
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("AGY_USAGE_SCRIPT prefers agy usage --json with fallback only for older CLI builds", () => {
+  assert.ok(AGY_USAGE_SCRIPT.includes("['usage', '--json']"));
+  assert.ok(AGY_USAGE_SCRIPT.includes("['-p', '/usage', '--output-format', 'json']"));
+  assert.ok(AGY_USAGE_SCRIPT.includes("unexpected argument"));
+  assert.ok(AGY_USAGE_SCRIPT.includes("AGY_CLI_DISABLE_AUTO_UPDATE: 'true'"));
+  assert.ok(AGY_USAGE_SCRIPT.includes("windowsHide: true"));
+});
+
+test("parseAgyQuota sorts [weekly, 5h] -> [5h, weekly], normalizes epoch-0 reset, handles stray lines & errors", () => {
+  const now = Date.parse("2026-12-06T00:54:00Z");
+  const v1525Payload = [
+    "notice: checking account",
+    JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          plan_tier: "Pro",
+          remaining_credits: 42,
+          groups: [
+            {
+              name: "Gemini Models",
+              description: "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
+              buckets: [
+                { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.984, reset_time: "2026-12-12T21:58:27Z" },
+                { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.936, reset_time: "2026-12-06T02:58:27Z" }
+              ]
+            },
+            {
+              name: "Claude and GPT models",
+              description: "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+              buckets: [
+                { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.9595, reset_time: "2026-12-07T00:34:11Z" },
+                { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }
+              ]
+            }
+          ]
+        }
+      }
+    })
+  ].join("\n");
+
+  const snap = parseAgyQuota(v1525Payload, now);
+  assert.ok(snap);
+  assert.equal(snap.pillText, "AGY G:94/98% · 3P:100/96%");
+  assert.deepEqual(snap.badges, ["PRO", "42 credits"]);
+  assert.equal(snap.groups[0].buckets[0].id, "gemini-5h");
+  assert.equal(snap.groups[0].buckets[1].id, "gemini-weekly");
+  assert.equal(snap.groups[1].buckets[0].id, "3p-5h");
+  assert.equal(snap.groups[1].buckets[0].resetTime, null);
+  assert.equal(snap.groups[1].buckets[1].resetTime, "2026-12-07T00:34:11Z");
+
+  assert.equal(parseAgyQuota(JSON.stringify({ status: "ERROR", error: { message: "unauthenticated" } }), now), null);
+});
+
+test("parseAgyQuota handles disabled buckets without dragging lowestFraction to zero", () => {
+  const mixedRaw = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Models: Gemini 4 Neon",
+            buckets: [
+              { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.85, reset_time: "2026-12-06T05:00:00Z" },
+              { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", disabled: true }
+            ]
+          }
+        ]
+      }
+    }
+  });
+
+  const mixed = parseAgyQuota(mixedRaw, 1000);
+  assert.ok(mixed);
+  assert.equal(mixed.pillText, "AGY G:85%");
+  assert.equal(mixed.lowestFraction, 0.85);
+  assert.equal(mixed.level, "good");
+  assert.equal(mixed.groups[0].buckets[1].disabled, true);
+  assert.equal(mixed.groups[0].buckets[1].percentage, null);
+  assert.equal(mixed.groups[0].buckets[1].level, "disabled");
+
+  const allDisabledRaw = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [{ id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", disabled: true }]
+          }
+        ]
+      }
+    }
+  });
+  const allDisabled = parseAgyQuota(allDisabledRaw, 1000);
+  assert.ok(allDisabled);
+  assert.equal(allDisabled.pillText, "AGY");
+  assert.equal(allDisabled.lowestFraction, null);
+  assert.equal(allDisabled.level, "disabled");
+});
+
+test("formatExecError prefers stderr, falls back to stdout for exit code 2, and truncates long lines", () => {
+  assert.equal(formatExecError({ code: 2, stdout: "", stderr: "  auth failed  \nmore" }, "agy"), "auth failed");
+  assert.equal(
+    formatExecError({ code: 2, stdout: "error: usage is not available with a Gemini API key; see https://aistudio.google.com/usage\n", stderr: "" }, "agy"),
+    "error: usage is not available with a Gemini API key; see https://aistudio.google.com/usage"
+  );
+  const longLine = "x".repeat(220);
+  const formatted = formatExecError({ code: 1, stdout: longLine, stderr: "" }, "agy");
+  assert.equal(formatted.length, 180);
+  assert.ok(formatted.endsWith("…"));
+  assert.equal(formatExecError({ code: 2, stdout: "", stderr: "" }, "agy"), "agy exited with code 2");
+});
+
+test("herdr-ctx.mjs extracts quota & plan_tier, preserves qts until quota changes, and applyLiveAgyUpdates overlays local sessions", () => {
+  const payload = {
+    product: "antigravity",
+    plan_tier: "Pro",
+    model: { display_name: "Gemini 4 Neon (High)", effort: "high" },
+    context_window: { context_window_size: 1000000, used_percentage: 20, current_usage: { input_tokens: 200000, cache_read_input_tokens: 0, output_tokens: 100 } },
+    quota: {
+      "gemini-5h": { remaining_fraction: 0.7234, reset_time: "2026-12-06T05:00:00Z" },
+      "3p-5h": { remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+      "3p-weekly": { disabled: true }
+    }
+  };
+
+  const label = extractContextLabel(payload);
+  assert.equal(label.tier, "Pro");
+  assert.deepEqual(label.q, {
+    "gemini-5h": { f: 0.723, r: "2026-12-06T05:00:00Z" },
+    "3p-5h": { f: 1 },
+    "3p-weekly": { d: 1 }
+  });
+
+  const s1 = stampQuotaTimestamp(label, null, 2000);
+  assert.equal(s1.qts, 2000);
+  const s2 = stampQuotaTimestamp(label, s1, 5000);
+  assert.equal(s2.qts, 2000);
+  const changed = extractContextLabel({ ...payload, quota: { ...payload.quota, "gemini-5h": { remaining_fraction: 0.45, reset_time: "2026-12-06T05:00:00Z" } } });
+  const s3 = stampQuotaTimestamp(changed, s2, 6000);
+  assert.equal(s3.qts, 6000);
+
+  const baseSnap = parseAgyQuota(
+    JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.95, reset_time: "2026-12-06T05:00:00Z" },
+                { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.99, reset_time: "2026-12-12T00:00:00Z" }
+              ]
+            }
+          ]
+        }
+      }
+    }),
+    5000
+  );
+
+  // Remote terminal and stale local terminal are ignored for quota overlay
+  const staleAndRemoteTerms = [
+    { address: "remote-box/t1", state: "live", program: { key: "antigravity" }, labels: { "agy.ctx": JSON.stringify(s3) } },
+    { address: "t1", state: "live", program: { key: "antigravity" }, labels: { "agy.ctx": JSON.stringify({ ...s3, qts: 4000 }) } }
+  ];
+  const unchanged = applyLiveAgyUpdates(baseSnap, staleAndRemoteTerms, [], 7000);
+  assert.equal(unchanged.groups[0].buckets[0].percentage, 95);
+  assert.deepEqual(unchanged.badges, ["PRO"]);
+
+  // Fresh local terminal updates matching bucket + recomputes pillText/level/updatedAt
+  const freshTerms = [
+    { address: "t1", state: "live", program: { key: "antigravity" }, labels: { "agy.ctx": JSON.stringify(s3) } }
+  ];
+  const updated = applyLiveAgyUpdates(baseSnap, freshTerms, [], 7000);
+  assert.equal(updated.groups[0].buckets[0].percentage, 45);
+  assert.equal(updated.groups[0].buckets[0].level, "warn");
+  assert.equal(updated.lowestFraction, 0.45);
+  assert.equal(updated.level, "warn");
+  assert.equal(updated.pillText, "AGY G:45/99%");
+  assert.equal(updated.updatedAt, 6000);
+  assert.deepEqual(updated.badges, ["PRO"]);
 });

@@ -9,7 +9,7 @@ Each mod folder is laid out like `~/.config/herdr-app` (without a `layouts/` fol
 | Mod | Description | Install Prompt |
 | --- | --- | --- |
 | [**my-files**](my-files/) | Lazy file browser for the focused pane's folder with native GPUI Markdown (`TextView.markdown`) rendering, a `Preview \| Raw` toggle, live reload on disk changes, and clickable relative/external links. | `Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/latuannetnam/my-herdr-mods--my-files` |
-| [**agent-quota**](agent-quota/) | Compact multi-agent quota status bar pills and a unified tabbed Quota Hub popup (`All \| AGY \| Codex`) for Antigravity (`agy`) and OpenAI Codex (`codex`), backed by a pluggable zero-token provider registry. | `Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/latuannetnam/my-herdr-mods--agent-quota` |
+| [**agent-quota**](agent-quota/) | Compact multi-agent quota status bar pills, live Antigravity Session Context pill (`agy.ctx`), and a unified tabbed Quota Hub popup (`All \| AGY \| Codex`) using `agy usage --json` (with `-p /usage` fallback) and `codex app-server`. | `Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/latuannetnam/my-herdr-mods--agent-quota` |
 
 ## Structure
 

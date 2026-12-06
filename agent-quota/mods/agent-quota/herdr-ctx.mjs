@@ -34,7 +34,7 @@ export function extractContextLabel(payload) {
 
   const pct = Math.round(Math.max(0, Math.min(100, rawPct)) * 10) / 10;
 
-  return {
+  const result = {
     pct,
     used,
     size,
@@ -54,6 +54,57 @@ export function extractContextLabel(payload) {
         : null,
     over200k: Boolean(payload.exceeds_200k_tokens)
   };
+
+  const tier = typeof payload.plan_tier === "string" ? payload.plan_tier.trim().slice(0, 24) : "";
+  if (tier) {
+    result.tier = tier;
+  }
+
+  if (payload.quota && typeof payload.quota === "object" && !Array.isArray(payload.quota)) {
+    const q = {};
+    for (const [id, info] of Object.entries(payload.quota)) {
+      if (!id || !info || typeof info !== "object") continue;
+      if (info.disabled === true) {
+        q[id] = { d: 1 };
+      } else if (
+        info.remaining_fraction !== null &&
+        info.remaining_fraction !== undefined &&
+        Number.isFinite(Number(info.remaining_fraction))
+      ) {
+        const clamped = Math.max(0, Math.min(1, Number(info.remaining_fraction)));
+        const f = Math.round(clamped * 1000) / 1000;
+        const resetMs = typeof info.reset_time === "string" ? Date.parse(info.reset_time) : NaN;
+        q[id] = Number.isFinite(resetMs) && resetMs > 0 ? { f, r: info.reset_time } : { f };
+      }
+    }
+    if (Object.keys(q).length > 0) {
+      result.q = q;
+    }
+  }
+
+  return result;
+}
+
+export function stampQuotaTimestamp(label, prevLabel, nowMs = Date.now()) {
+  if (!label || !label.q) return label;
+  const sameQuota = JSON.stringify(label.q) === JSON.stringify(prevLabel?.q ?? null);
+  if (sameQuota && typeof prevLabel?.qts === "number" && Number.isFinite(prevLabel.qts)) {
+    return { ...label, qts: prevLabel.qts };
+  }
+  return { ...label, qts: nowMs };
+}
+
+export function readCachedLabel(termId, cacheDir = os.tmpdir()) {
+  if (!termId || typeof termId !== "string") return null;
+  const safe = termId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const cacheFile = path.join(cacheDir, `herdr-agy-ctx-${safe}.json`);
+  try {
+    const raw = fs.readFileSync(cacheFile, "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 export function formatWindowTitle(payload) {
@@ -118,7 +169,8 @@ export function main() {
     const termId = process.env.HC_TERMINAL_ID;
     const label = extractContextLabel(payload);
     if (termId && label) {
-      syncTerminalLabel(termId, JSON.stringify(label));
+      const stamped = stampQuotaTimestamp(label, readCachedLabel(termId));
+      syncTerminalLabel(termId, JSON.stringify(stamped));
     }
   } catch {
     // Never fail the hook.
