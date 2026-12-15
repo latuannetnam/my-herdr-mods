@@ -629,7 +629,7 @@ export default class AgentQuota extends View {
     }
 
     const levelColor = this.contextColorFor(ctx.level, t);
-    const filled = Math.max(0, Math.min(100, Math.round(ctx.pct)));
+    const filled = ctx.compacted ? 0 : Math.max(0, Math.min(100, Math.round(ctx.pct)));
     const empty = 100 - filled;
 
     const usageCard = v_flex()
@@ -661,7 +661,23 @@ export default class AgentQuota extends View {
                 .child(ctx.effort.toUpperCase())
             )
           )
-          .when(ctx.over200k, el =>
+          .when(ctx.compacted, el =>
+            el.child(
+              div()
+                .flex_none()
+                .px(6)
+                .py(1)
+                .rounded(4)
+                .text_size(10)
+                .font_semibold()
+                .bg(t.popover)
+                .border_1()
+                .border_color(t.done)
+                .text_color(t.done)
+                .child("COMPACTED")
+            )
+          )
+          .when(!ctx.compacted && ctx.over200k, el =>
             el.child(
               div()
                 .flex_none()
@@ -687,19 +703,24 @@ export default class AgentQuota extends View {
           .items_center()
           .text_size(11)
           .child(div().text_color(t.muted).child("Context Window Used"))
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .child(div().font_semibold().text_color(levelColor).child(`${ctx.pct}%`))
-              .when(ctx.size > 0, el =>
-                el.child(
-                  div()
-                    .text_size(10)
-                    .text_color(t.dim)
-                    .child(`· ${formatTokenCount(ctx.used)} / ${formatTokenCount(ctx.size)}`)
+          .when(ctx.compacted, el =>
+            el.child(div().font_semibold().text_color(levelColor).child("Compacted · updates next turn"))
+          )
+          .when(!ctx.compacted, el =>
+            el.child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(div().font_semibold().text_color(levelColor).child(`${ctx.pct}%`))
+                .when(ctx.size > 0, el2 =>
+                  el2.child(
+                    div()
+                      .text_size(10)
+                      .text_color(t.dim)
+                      .child(`· ${formatTokenCount(ctx.used)} / ${formatTokenCount(ctx.size)}`)
+                  )
                 )
-              )
+            )
           )
       )
       .child(
@@ -729,12 +750,24 @@ export default class AgentQuota extends View {
       .bg(t.surface)
       .border_1()
       .border_color(t.border)
-      .child(row("Current Input Tokens", ctx.in.toLocaleString()))
-      .child(row("Cache Read Tokens", ctx.cache.toLocaleString()))
-      .when(ctx.cacheCreate > 0, el => el.child(row("Cache Creation Tokens", ctx.cacheCreate.toLocaleString())))
-      .child(row("Current Output Tokens", ctx.out.toLocaleString()))
-      .child(row("Session Total (In / Out)", `${formatTokenCount(ctx.totIn)} / ${formatTokenCount(ctx.totOut)}`))
-      .when(ctx.cost !== null, el => el.child(row("Estimated Cost", `$${ctx.cost.toFixed(4)}`)));
+      .when(ctx.compacted, el =>
+        el
+          .when(ctx.summaryTok > 0, el2 =>
+            el2.child(row("Compaction Summary", `${ctx.summaryTok.toLocaleString()} tokens`))
+          )
+          .when(ctx.size > 0, el2 => el2.child(row("Context Window Size", formatTokenCount(ctx.size))))
+          .child(row("Session Total (In / Out)", `${formatTokenCount(ctx.totIn)} / ${formatTokenCount(ctx.totOut)}`))
+          .when(ctx.cost !== null, el2 => el2.child(row("Estimated Cost", `$${ctx.cost.toFixed(4)}`)))
+      )
+      .when(!ctx.compacted, el =>
+        el
+          .child(row("Current Input Tokens", ctx.in.toLocaleString()))
+          .child(row("Cache Read Tokens", ctx.cache.toLocaleString()))
+          .when(ctx.cacheCreate > 0, el2 => el2.child(row("Cache Creation Tokens", ctx.cacheCreate.toLocaleString())))
+          .child(row("Current Output Tokens", ctx.out.toLocaleString()))
+          .child(row("Session Total (In / Out)", `${formatTokenCount(ctx.totIn)} / ${formatTokenCount(ctx.totOut)}`))
+          .when(ctx.cost !== null, el2 => el2.child(row("Estimated Cost", `$${ctx.cost.toFixed(4)}`)))
+      );
 
     return root
       .child(header)

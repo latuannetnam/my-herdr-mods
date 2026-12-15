@@ -16,7 +16,13 @@ import {
 import { parseAgyQuota, applyLiveAgyUpdates, agyProvider, AGY_USAGE_SCRIPT } from "./providers/agy.js";
 import { parseCodexQuota, codexProvider, CODEX_RPC_SCRIPT } from "./providers/codex.js";
 import { PROVIDERS } from "./providers/index.js";
-import { extractContextLabel, formatWindowTitle, stampQuotaTimestamp, syncTerminalLabel } from "./herdr-ctx.mjs";
+import {
+  detectCompactedTail,
+  extractContextLabel,
+  formatWindowTitle,
+  stampQuotaTimestamp,
+  syncTerminalLabel
+} from "./herdr-ctx.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -596,4 +602,153 @@ test("herdr-ctx.mjs extracts quota & plan_tier, preserves qts until quota change
   assert.equal(updated.pillText, "AGY G:45/99%");
   assert.equal(updated.updatedAt, 6000);
   assert.deepEqual(updated.badges, ["PRO"]);
+});
+
+test("detectCompactedTail detects trailing CHECKPOINT, handles large logs and brain fallback, and ignores pre-turn checkpoints", () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-compact-test-"));
+  try {
+    const cid = "b74b0870-65de-4b1e-90d8-7b5a966bda42";
+    const logDir = path.join(tmpHome, ".gemini", "antigravity-cli", "brain", cid, ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const transcriptFile = path.join(logDir, "transcript.jsonl");
+
+    // 1. Ends in PLANNER_RESPONSE -> null
+    fs.writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE" }),
+        JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", input_tokens: 100 })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    assert.equal(detectCompactedTail(transcriptFile, cid, { homeDir: tmpHome }), null);
+
+    // 2. Ends in CHECKPOINT (DONE) -> returns summaryTok and beforeTok
+    fs.writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 1486, type: "PLANNER_RESPONSE", status: "DONE" }),
+        JSON.stringify({ step_index: 1487, type: "USER_INPUT", status: "DONE" }),
+        JSON.stringify({ step_index: 1488, type: "CHECKPOINT", status: "DONE", input_tokens: 328479, cache_read_tokens: 0, output_tokens: 3719 })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    assert.deepEqual(detectCompactedTail(transcriptFile, cid, { homeDir: tmpHome }), {
+      summaryTok: 3719,
+      beforeTok: 328479
+    });
+
+    // 3. CHECKPOINT followed by USER_INPUT (before next PLANNER_RESPONSE) -> still detected
+    fs.appendFileSync(transcriptFile, JSON.stringify({ step_index: 1489, type: "USER_INPUT", status: "DONE" }) + "\n", "utf8");
+    assert.deepEqual(detectCompactedTail(transcriptFile, cid, { homeDir: tmpHome }), {
+      summaryTok: 3719,
+      beforeTok: 328479
+    });
+
+    // 4. Fallback via cid when transcript_path is omitted or missing
+    assert.deepEqual(detectCompactedTail("", cid, { homeDir: tmpHome }), {
+      summaryTok: 3719,
+      beforeTok: 328479
+    });
+    assert.deepEqual(detectCompactedTail(path.join(tmpHome, "missing.jsonl"), cid, { homeDir: tmpHome }), {
+      summaryTok: 3719,
+      beforeTok: 328479
+    });
+
+    // 5. CHECKPOINT followed by PLANNER_RESPONSE -> null
+    fs.appendFileSync(transcriptFile, JSON.stringify({ step_index: 1490, type: "PLANNER_RESPONSE", status: "DONE" }) + "\n", "utf8");
+    assert.equal(detectCompactedTail(transcriptFile, cid, { homeDir: tmpHome }), null);
+
+    // 6. Large transcript (> 150 KB filler + trailing CHECKPOINT) -> tail-read skips partial line and detects CHECKPOINT
+    const largeFile = path.join(tmpHome, "large-transcript.jsonl");
+    const fillerLine = JSON.stringify({ type: "GENERIC", status: "DONE", content: "x".repeat(2000) });
+    const chunks = [];
+    for (let i = 0; i < 80; i++) chunks.push(fillerLine);
+    chunks.push(JSON.stringify({ step_index: 200, type: "CHECKPOINT", status: "DONE", input_tokens: 200000, cache_read_tokens: 50000, output_tokens: 4120 }));
+    fs.writeFileSync(largeFile, chunks.join("\n") + "\n", "utf8");
+    assert.deepEqual(detectCompactedTail(largeFile, "", { homeDir: tmpHome }), {
+      summaryTok: 4120,
+      beforeTok: 250000
+    });
+
+    // 7. Missing / malformed file -> null without throwing
+    const badFile = path.join(tmpHome, "bad.jsonl");
+    fs.writeFileSync(badFile, "{not valid json\n", "utf8");
+    assert.equal(detectCompactedTail(badFile, "", { homeDir: tmpHome }), null);
+    assert.equal(detectCompactedTail(path.join(tmpHome, "nope.jsonl"), "", { homeDir: tmpHome }), null);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("extractContextLabel and parseAgyContextLabel handle post-compaction state cleanly", () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-extract-compact-"));
+  try {
+    const transcriptFile = path.join(tmpHome, "transcript.jsonl");
+    fs.writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 1486, type: "PLANNER_RESPONSE", status: "DONE" }),
+        JSON.stringify({ step_index: 1488, type: "CHECKPOINT", status: "DONE", input_tokens: 328479, cache_read_tokens: 0, output_tokens: 3719 })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const payload = {
+      conversation_id: "b74b0870-65de-4b1e-90d8-7b5a966bda42",
+      transcript_path: transcriptFile,
+      plan_tier: "Pro",
+      model: { id: "Orchestrator (Neon)", display_name: "Orchestrator (Neon)" },
+      context_window: {
+        total_input_tokens: 324855,
+        total_output_tokens: 632164,
+        context_window_size: 1048576,
+        used_percentage: 31,
+        current_usage: {
+          input_tokens: 3862,
+          output_tokens: 1272,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 302971
+        }
+      },
+      exceeds_200k_tokens: true,
+      quota: {
+        "gemini-5h": { remaining_fraction: 0.9, reset_time: "2026-12-15T06:00:00Z" }
+      }
+    };
+
+    const extracted = extractContextLabel(payload, { homeDir: tmpHome });
+    assert.ok(extracted);
+    assert.equal(extracted.compacted, true);
+    assert.equal(extracted.summaryTok, 3719);
+    assert.equal(extracted.pct, 0);
+    assert.equal(extracted.used, 0);
+    assert.equal(extracted.in, 0);
+    assert.equal(extracted.cache, 0);
+    assert.equal(extracted.cacheCreate, 0);
+    assert.equal(extracted.out, 0);
+    assert.equal(extracted.over200k, false);
+    assert.equal(extracted.size, 1048576);
+    assert.equal(extracted.totIn, 324855);
+    assert.equal(extracted.totOut, 632164);
+    assert.equal(extracted.model, "Orchestrator (Neon)");
+    assert.equal(extracted.tier, "Pro");
+    assert.deepEqual(extracted.q, { "gemini-5h": { f: 0.9, r: "2026-12-15T06:00:00Z" } });
+
+    const stamped = stampQuotaTimestamp(extracted, null, 9000);
+    const parsed = parseAgyContextLabel(JSON.stringify(stamped));
+    assert.ok(parsed);
+    assert.equal(parsed.compacted, true);
+    assert.equal(parsed.summaryTok, 3719);
+    assert.equal(parsed.pct, 0);
+    assert.equal(parsed.pctRounded, 0);
+    assert.equal(parsed.level, "good");
+    assert.equal(parsed.over200k, false);
+    assert.equal(parsed.pillText, "Ctx Compacted");
+    assert.equal(parsed.tier, "Pro");
+    assert.equal(parsed.qts, 9000);
+    assert.deepEqual(parsed.q, { "gemini-5h": { disabled: false, fraction: 0.9, resetTime: "2026-12-15T06:00:00Z" } });
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

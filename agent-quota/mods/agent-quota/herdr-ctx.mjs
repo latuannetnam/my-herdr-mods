@@ -4,7 +4,96 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export function extractContextLabel(payload) {
+export function detectCompactedTail(transcriptPath, cid, opts = {}) {
+  const candidates = [];
+  if (typeof transcriptPath === "string" && transcriptPath.trim()) {
+    candidates.push(transcriptPath.trim());
+  }
+  if (typeof cid === "string" && /^[a-zA-Z0-9_-]+$/.test(cid)) {
+    const homeDir = opts.homeDir || os.homedir();
+    if (homeDir) {
+      const fallback = path.join(
+        homeDir,
+        ".gemini",
+        "antigravity-cli",
+        "brain",
+        cid,
+        ".system_generated",
+        "logs",
+        "transcript.jsonl"
+      );
+      if (!candidates.includes(fallback)) {
+        candidates.push(fallback);
+      }
+    }
+  }
+
+  const maxBytes = opts.maxBytes || 131072;
+
+  for (const filePath of candidates) {
+    let fd = null;
+    try {
+      fd = fs.openSync(filePath, "r");
+      const stat = fs.fstatSync(fd);
+      if (!stat || stat.size <= 0) continue;
+
+      const readLen = Math.min(stat.size, maxBytes);
+      const start = Math.max(0, stat.size - readLen);
+      const buf = Buffer.allocUnsafe(readLen);
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
+      if (bytesRead <= 0) continue;
+
+      let text = buf.toString("utf8", 0, bytesRead);
+      if (start > 0) {
+        const nl = text.indexOf("\n");
+        if (nl === -1) return null;
+        text = text.slice(nl + 1);
+      }
+
+      const lines = text
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(Boolean);
+
+      const minIdx = Math.max(0, lines.length - 20);
+      for (let i = lines.length - 1; i >= minIdx; i--) {
+        let entry;
+        try {
+          entry = JSON.parse(lines[i]);
+        } catch {
+          continue;
+        }
+        if (!entry || typeof entry !== "object") continue;
+        if (entry.type === "PLANNER_RESPONSE") {
+          return null;
+        }
+        if (entry.type === "CHECKPOINT" && (!entry.status || entry.status === "DONE")) {
+          return {
+            summaryTok: Math.max(0, Math.round(Number(entry.output_tokens) || 0)),
+            beforeTok: Math.max(
+              0,
+              Math.round((Number(entry.input_tokens) || 0) + (Number(entry.cache_read_tokens) || 0))
+            )
+          };
+        }
+      }
+    } catch {
+      // Missing or unreadable transcript; try next candidate or ignore.
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export function extractContextLabel(payload, opts = {}) {
   if (!payload || typeof payload !== "object" || (!payload.context_window && payload.product !== "antigravity" && !payload.model)) {
     return null;
   }
@@ -33,27 +122,36 @@ export function extractContextLabel(payload) {
   }
 
   const pct = Math.round(Math.max(0, Math.min(100, rawPct)) * 10) / 10;
+  const cid = String(payload.conversation_id || payload.session_id || "").slice(0, 64);
+  const compacted = opts.detectCompacted === false ? null : detectCompactedTail(payload.transcript_path, cid, opts);
 
   const result = {
-    pct,
-    used,
+    pct: compacted ? 0 : pct,
+    used: compacted ? 0 : used,
     size,
-    in: inTok,
-    cache: cacheTok,
-    cacheCreate: cacheCreateTok,
-    out: outTok,
+    in: compacted ? 0 : inTok,
+    cache: compacted ? 0 : cacheTok,
+    cacheCreate: compacted ? 0 : cacheCreateTok,
+    out: compacted ? 0 : outTok,
     totIn: Math.max(0, Math.round(Number(cw.total_input_tokens) || 0)),
     totOut: Math.max(0, Math.round(Number(cw.total_output_tokens) || 0)),
     model: String(payload.model?.display_name || payload.model?.id || "").slice(0, 64),
     effort: String(payload.model?.effort || "").slice(0, 16),
-    cid: String(payload.conversation_id || payload.session_id || "").slice(0, 64),
+    cid,
     title: String(payload.conversation_title || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 80),
     cost:
       typeof payload.cost?.total_usd === "number" && Number.isFinite(payload.cost.total_usd)
         ? Number(payload.cost.total_usd.toFixed(4))
         : null,
-    over200k: Boolean(payload.exceeds_200k_tokens)
+    over200k: compacted ? false : Boolean(payload.exceeds_200k_tokens)
   };
+
+  if (compacted) {
+    result.compacted = true;
+    if (compacted.summaryTok > 0) {
+      result.summaryTok = compacted.summaryTok;
+    }
+  }
 
   const tier = typeof payload.plan_tier === "string" ? payload.plan_tier.trim().slice(0, 24) : "";
   if (tier) {

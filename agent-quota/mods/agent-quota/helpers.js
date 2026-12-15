@@ -103,20 +103,23 @@ export function parseAgyContextLabel(rawLabel) {
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  if (typeof parsed.pct !== "number" && typeof parsed.size !== "number") return null;
+  const compacted = Boolean(parsed.compacted);
+  if (typeof parsed.pct !== "number" && typeof parsed.size !== "number" && !compacted) return null;
 
+  const summaryTok = Math.max(0, Math.round(Number(parsed.summaryTok) || 0));
   const size = Math.max(0, Math.round(Number(parsed.size) || 0));
-  const used = Math.max(0, Math.round(Number(parsed.used) || 0));
+  const used = compacted ? 0 : Math.max(0, Math.round(Number(parsed.used) || 0));
   const rawPct = Number.isFinite(Number(parsed.pct))
     ? Number(parsed.pct)
     : size > 0
       ? (used / size) * 100
       : 0;
-  const pct = Math.round(Math.max(0, Math.min(100, rawPct)) * 10) / 10;
-  const pctRounded = Math.round(pct);
-  const level = getContextLevel(pct);
-  const pillText =
-    size > 0
+  const pct = compacted ? 0 : Math.round(Math.max(0, Math.min(100, rawPct)) * 10) / 10;
+  const pctRounded = compacted ? 0 : Math.round(pct);
+  const level = compacted ? "good" : getContextLevel(pct);
+  const pillText = compacted
+    ? "Ctx Compacted"
+    : size > 0
       ? `Ctx ${pctRounded}% · ${formatTokenCount(used)}/${formatTokenCount(size)}`
       : `Ctx ${pctRounded}%`;
 
@@ -163,7 +166,9 @@ export function parseAgyContextLabel(rawLabel) {
     cid: typeof parsed.cid === "string" ? parsed.cid : "",
     title: typeof parsed.title === "string" ? parsed.title : "",
     cost: typeof parsed.cost === "number" && Number.isFinite(parsed.cost) ? parsed.cost : null,
-    over200k: Boolean(parsed.over200k),
+    over200k: compacted ? false : Boolean(parsed.over200k),
+    compacted,
+    summaryTok,
     tier,
     q,
     qts,
