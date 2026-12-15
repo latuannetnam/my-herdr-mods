@@ -20,6 +20,7 @@ import {
   detectCompactedTail,
   extractContextLabel,
   formatWindowTitle,
+  parseAutoCompactOverride,
   stampQuotaTimestamp,
   syncTerminalLabel
 } from "./herdr-ctx.mjs";
@@ -255,12 +256,12 @@ test("parseAgyContextLabel parses compact JSON labels and handles edge cases", (
   assert.equal(valid.pct, 14.2);
   assert.equal(valid.pctRounded, 14);
   assert.equal(valid.level, "good");
-  assert.equal(valid.pillText, "Ctx 14% · 84k/1M");
+  assert.equal(valid.pillText, "Ctx 14% · 84k");
   assert.equal(valid.cost, 0.4213);
 
   const fresh = parseAgyContextLabel(JSON.stringify({ pct: 0, used: 0, size: 1048576 }));
   assert.ok(fresh);
-  assert.equal(fresh.pillText, "Ctx 0% · 0/1M");
+  assert.equal(fresh.pillText, "Ctx 0%");
 
   const unknownSize = parseAgyContextLabel(JSON.stringify({ pct: 18, used: 0, size: 0 }));
   assert.ok(unknownSize);
@@ -317,7 +318,7 @@ test("resolveFocusedAgyContext & resolveAgyContextForTerminal handle local, remo
   const localCtx = resolveFocusedAgyContext({ terminal: "t13" }, terms, agentList);
   assert.ok(localCtx);
   assert.equal(localCtx.address, "t13");
-  assert.equal(localCtx.pillText, "Ctx 25% · 262k/1M");
+  assert.equal(localCtx.pillText, "Ctx 25% · 262k");
 
   const remoteCtx = resolveFocusedAgyContext({ terminal: "remote-box/t1" }, terms, agentList);
   assert.ok(remoteCtx);
@@ -751,4 +752,44 @@ test("extractContextLabel and parseAgyContextLabel handle post-compaction state 
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test("parseAutoCompactOverride, extractContextLabel, and parseAgyContextLabel handle AGY_CLI_AUTO_COMPACT_OVERRIDE ceiling", () => {
+  assert.equal(parseAutoCompactOverride("60%", 1048576), 629146);
+  assert.equal(parseAutoCompactOverride("800K", 1048576), 800000);
+  assert.equal(parseAutoCompactOverride("0.5M", 1048576), 500000);
+  assert.equal(parseAutoCompactOverride("600000", 1048576), 600000);
+  assert.equal(parseAutoCompactOverride("", 1048576), null);
+  assert.equal(parseAutoCompactOverride(undefined, 1048576), null);
+  assert.equal(parseAutoCompactOverride("0%", 1048576), null);
+  assert.equal(parseAutoCompactOverride("120%", 1048576), null);
+  assert.equal(parseAutoCompactOverride("60%", 0), null);
+  assert.equal(parseAutoCompactOverride("invalid", 1048576), null);
+
+  const basePayload = {
+    product: "antigravity",
+    model: { display_name: "Orchestrator (Neon)" },
+    context_window: {
+      context_window_size: 1048576,
+      used_percentage: 8.8,
+      current_usage: { input_tokens: 3208, cache_read_input_tokens: 38405, output_tokens: 574 }
+    }
+  };
+
+  const withCeiling = extractContextLabel(basePayload, {
+    detectCompacted: false,
+    env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: "60%" }
+  });
+  assert.equal(withCeiling.ceil, 629146);
+  const parsedWithCeiling = parseAgyContextLabel(JSON.stringify(withCeiling));
+  assert.equal(parsedWithCeiling.ceil, 629146);
+  assert.equal(parsedWithCeiling.pillText, "Ctx 9% · 42k");
+
+  const withoutCeiling = extractContextLabel(basePayload, {
+    detectCompacted: false,
+    env: {}
+  });
+  assert.equal(withoutCeiling.ceil, undefined);
+  const parsedWithoutCeiling = parseAgyContextLabel(JSON.stringify(withoutCeiling));
+  assert.equal(parsedWithoutCeiling.ceil, 0);
 });

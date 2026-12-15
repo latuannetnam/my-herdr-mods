@@ -93,6 +93,30 @@ export function detectCompactedTail(transcriptPath, cid, opts = {}) {
   return null;
 }
 
+export function parseAutoCompactOverride(raw, size = 0) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const pctMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*%$/);
+  if (pctMatch) {
+    const num = Number(pctMatch[1]);
+    if (!Number.isFinite(num) || num <= 0 || num > 100 || !(size > 0)) return null;
+    return Math.round((size * num) / 100);
+  }
+
+  const tokMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*([kKmM])?$/);
+  if (tokMatch) {
+    const num = Number(tokMatch[1]);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    const unit = tokMatch[2] ? tokMatch[2].toLowerCase() : "";
+    const multiplier = unit === "k" ? 1000 : unit === "m" ? 1000000 : 1;
+    return Math.round(num * multiplier);
+  }
+
+  return null;
+}
+
 export function extractContextLabel(payload, opts = {}) {
   if (!payload || typeof payload !== "object" || (!payload.context_window && payload.product !== "antigravity" && !payload.model)) {
     return null;
@@ -151,6 +175,12 @@ export function extractContextLabel(payload, opts = {}) {
     if (compacted.summaryTok > 0) {
       result.summaryTok = compacted.summaryTok;
     }
+  }
+
+  const env = opts.env ?? process.env;
+  const ceil = parseAutoCompactOverride(env?.AGY_CLI_AUTO_COMPACT_OVERRIDE, size);
+  if (ceil && ceil > 0) {
+    result.ceil = ceil;
   }
 
   const tier = typeof payload.plan_tier === "string" ? payload.plan_tier.trim().slice(0, 24) : "";

@@ -702,25 +702,12 @@ export default class AgentQuota extends View {
           .justify_between()
           .items_center()
           .text_size(11)
-          .child(div().text_color(t.muted).child("Context Window Used"))
+          .child(div().text_color(t.muted).child("Auto-Compact Usage"))
           .when(ctx.compacted, el =>
             el.child(div().font_semibold().text_color(levelColor).child("Compacted · updates next turn"))
           )
           .when(!ctx.compacted, el =>
-            el.child(
-              h_flex()
-                .gap(6)
-                .items_center()
-                .child(div().font_semibold().text_color(levelColor).child(`${ctx.pct}%`))
-                .when(ctx.size > 0, el2 =>
-                  el2.child(
-                    div()
-                      .text_size(10)
-                      .text_color(t.dim)
-                      .child(`· ${formatTokenCount(ctx.used)} / ${formatTokenCount(ctx.size)}`)
-                  )
-                )
-            )
+            el.child(div().font_semibold().text_color(levelColor).child(`${ctx.pct}%`))
           )
       )
       .child(
@@ -742,6 +729,18 @@ export default class AgentQuota extends View {
         .child(div().text_color(t.muted).child(labelText))
         .child(div().font_medium().text_color(t.foreground).child(valueText));
 
+    const rawCtxPct = ctx.size > 0 ? Math.round((ctx.used / ctx.size) * 1000) / 10 : 0;
+    const activeContextValue =
+      ctx.size > 0
+        ? `${formatTokenCount(ctx.used)} / ${formatTokenCount(ctx.size)} (${rawCtxPct}%)`
+        : formatTokenCount(ctx.used);
+    const ceilValue =
+      ctx.ceil > 0
+        ? ctx.size > 0
+          ? `${Math.round((ctx.ceil / ctx.size) * 100)}% (${formatTokenCount(ctx.ceil)})`
+          : formatTokenCount(ctx.ceil)
+        : "";
+
     const breakdownCard = v_flex()
       .flex_none()
       .gap(5)
@@ -756,11 +755,14 @@ export default class AgentQuota extends View {
             el2.child(row("Compaction Summary", `${ctx.summaryTok.toLocaleString()} tokens`))
           )
           .when(ctx.size > 0, el2 => el2.child(row("Context Window Size", formatTokenCount(ctx.size))))
+          .when(ctx.ceil > 0, el2 => el2.child(row("Auto-Compact Ceiling", ceilValue)))
           .child(row("Session Total (In / Out)", `${formatTokenCount(ctx.totIn)} / ${formatTokenCount(ctx.totOut)}`))
           .when(ctx.cost !== null, el2 => el2.child(row("Estimated Cost", `$${ctx.cost.toFixed(4)}`)))
       )
       .when(!ctx.compacted, el =>
         el
+          .when(ctx.size > 0 || ctx.used > 0, el2 => el2.child(row("Active Context", activeContextValue)))
+          .when(ctx.ceil > 0, el2 => el2.child(row("Auto-Compact Ceiling", ceilValue)))
           .child(row("Current Input Tokens", ctx.in.toLocaleString()))
           .child(row("Cache Read Tokens", ctx.cache.toLocaleString()))
           .when(ctx.cacheCreate > 0, el2 => el2.child(row("Cache Creation Tokens", ctx.cacheCreate.toLocaleString())))

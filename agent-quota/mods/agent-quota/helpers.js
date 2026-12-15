@@ -107,6 +107,7 @@ export function parseAgyContextLabel(rawLabel) {
   if (typeof parsed.pct !== "number" && typeof parsed.size !== "number" && !compacted) return null;
 
   const summaryTok = Math.max(0, Math.round(Number(parsed.summaryTok) || 0));
+  const ceil = Math.max(0, Math.round(Number(parsed.ceil) || 0));
   const size = Math.max(0, Math.round(Number(parsed.size) || 0));
   const used = compacted ? 0 : Math.max(0, Math.round(Number(parsed.used) || 0));
   const rawPct = Number.isFinite(Number(parsed.pct))
@@ -119,8 +120,8 @@ export function parseAgyContextLabel(rawLabel) {
   const level = compacted ? "good" : getContextLevel(pct);
   const pillText = compacted
     ? "Ctx Compacted"
-    : size > 0
-      ? `Ctx ${pctRounded}% · ${formatTokenCount(used)}/${formatTokenCount(size)}`
+    : used > 0
+      ? `Ctx ${pctRounded}% · ${formatTokenCount(used)}`
       : `Ctx ${pctRounded}%`;
 
   let q = null;
@@ -169,6 +170,7 @@ export function parseAgyContextLabel(rawLabel) {
     over200k: compacted ? false : Boolean(parsed.over200k),
     compacted,
     summaryTok,
+    ceil,
     tier,
     q,
     qts,
