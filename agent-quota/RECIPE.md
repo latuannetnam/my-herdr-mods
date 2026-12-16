@@ -63,22 +63,31 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
 
 ### Codex Session Context setup
 
-On each host that runs Codex inside Herdr, merge these entries into the existing `hooks` object in `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). Use the full, quoted path to the installed helper. The example uses Windows paths. On Linux or macOS, use the corresponding absolute paths, including the full path to Node if it comes from a version manager.
+The `Ctx` pill shows token usage for the focused chat. The Codex quota pill polls account limits independently. Set up the hooks on each host where Codex runs, including WSL or SSH hosts.
+
+1. In a Herdr terminal on that host, check that `node --version` and `hc --version` work. The bridge uses the terminal's `HC_TERMINAL_ID` to publish `codex.ctx`. Check that `herdr-codex-ctx.mjs` is installed under `$HERDR_APP_HOME/mods/agent-quota/` (default `~/.config/herdr-app/mods/agent-quota/`). Copy the helper there if needed.
+2. Open `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). For a new file, use the JSON below. For an existing file, append the matching group to each event's array, preserving other handlers. Update any existing Herdr context command in place to avoid duplicates.
+3. Replace the example helper path in all four commands with its absolute path on that host. On Windows, keep `node` on PATH and use forward slashes. If the helper path contains spaces, use `node \"C:/Users/Your Name/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs\"` inside the JSON string. On macOS or Linux, use the absolute Node executable path if your version manager omits Node from the hook's PATH.
 
 ```json
 {
   "hooks": {
-    "SessionStart": [{ "hooks": [{ "type": "command", "command": "node \"C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs\"", "timeout": 5 }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "node \"C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs\"", "timeout": 5 }] }],
-    "PostCompact": [{ "hooks": [{ "type": "command", "command": "node \"C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs\"", "timeout": 5 }] }],
-    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "node \"C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs\"", "timeout": 5 }] }]
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "node C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs", "timeout": 5 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "node C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs", "timeout": 5 }] }],
+    "PostCompact": [{ "hooks": [{ "type": "command", "command": "node C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs", "timeout": 5 }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "node C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs", "timeout": 5 }] }]
   }
 }
 ```
 
-Restart Codex in Herdr and review and approve the added commands in `/hooks` if prompted. On versions supporting `PostModelRequest`, add the same command under that event for updates during long turns when the latest usage is already written to disk. The hook uses the launching terminal's `HC_TERMINAL_ID` and needs `hc` on that host's PATH.
+**Launch and trust.** Start Codex with Herdr's built-in Codex launcher or run `codex --no-daemon` in each shell tab. To keep an existing chat, exit Codex in that tab and run `codex --no-daemon resume <session-id>` with the chat's actual ID. Open `/hooks`, review all four `herdr-codex-ctx.mjs` entries, and trust them. Codex skips new or changed hooks until you [review and trust their definitions](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks). Repeat this after editing a command.
 
-Herdr's built-in Codex launcher passes `--no-daemon`. In a generic terminal tab, run `codex --no-daemon`, or `codex --no-daemon resume <session-id>` to keep an existing chat. A shared Codex daemon can reuse the terminal identity of the pane that started it, which sends context updates to the wrong pane. A new chat shows the pill after its first usage reading.
+**Verify two tabs.** Send a prompt in each chat and wait for both replies to finish. A new chat needs its first transcript usage record before the pill appears. Switch tabs and open each `Ctx` pill. Send a follow-up in one tab and check that only its reading updates. On Codex versions supporting `PostModelRequest`, you can optionally add and trust the same command for that event to show usage written during long turns.
+
+**Troubleshooting**
+
+- **Hook exited with code 1 on Windows.** PowerShell treats a leading quoted executable path such as `"C:/Program Files/nodejs/node.exe"` as a string. Use the `node` command shown above and review the updated entries in `/hooks`.
+- **New tab blank, older tab updates (open issue).** Plain `codex` can share a daemon that reuses the first terminal's `HC_TERMINAL_ID`. A trusted hook can then publish the right token count to the wrong tab. From a separate shell, use `hc ls` to identify both terminals and compare `labels["codex.ctx"].cid` (the session ID inside the JSON label) in `hc get <terminal-id>` for each. Relaunch affected sessions with `--no-daemon` as described above and repeat the two-tab check.
 
 ### Antigravity Session Context Helper Setup (Windows & Linux)
 
