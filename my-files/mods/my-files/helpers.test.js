@@ -6,6 +6,7 @@ import {
   classifyLink,
   probeFolderTarget,
   checkFileTransferInstalled,
+  shouldRecheckFileTransferPresence,
   buildTransferLaunchPayload,
   findActiveSpaceTransferTab
 } from "./helpers.js";
@@ -121,4 +122,11 @@ test("file-transfer presence check, launch payload, and active-space tab lookup"
     ),
     { spaceId: "s2", tabId: "t2" }
   );
+});
+
+test("shouldRecheckFileTransferPresence throttles updates while allowing initial and forced timer rechecks", () => {
+  assert.equal(shouldRecheckFileTransferPresence({ lastCheckedAt: 0, now: 1000 }), true);
+  assert.equal(shouldRecheckFileTransferPresence({ lastCheckedAt: 1000, now: 3500, throttleMs: 5000 }), false);
+  assert.equal(shouldRecheckFileTransferPresence({ lastCheckedAt: 1000, now: 6000, throttleMs: 5000 }), true);
+  assert.equal(shouldRecheckFileTransferPresence({ lastCheckedAt: 1000, now: 1200, throttleMs: 5000, force: true }), true);
 });

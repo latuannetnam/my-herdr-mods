@@ -19,6 +19,8 @@ import {
   formatElapsed,
   formatShortDate,
   resolveTransferActionLabel,
+  resolveTransferActionVisual,
+  filterVisibleSelectedEntries,
   findExistingTransferTab,
   shouldRedirectOverlayToExistingTab
 } from "./helpers.js";
@@ -189,4 +191,31 @@ test("main.js never reuses synchronous Context across await or calls cx.notify/s
   const directAsyncHandlerCall = /\.\s*(on_click|on_mouse_down|on_drop|on_key_down)\([^)]*=>\s*(?:\{[^}]*?)?\bthis\.(refreshPane|jumpToActiveSpace|enqueueSelected|handleDrop|submitInlinePrompt|confirmDelete|submitPathEdit|pollOnce)\s*\(\s*([^,)]+,\s*)?cx\b/g;
   const badMatches = [...src.matchAll(directAsyncHandlerCall)].map(m => m[0]);
   assert.deepEqual(badMatches, []);
+});
+
+test("filterVisibleSelectedEntries and resolveTransferActionVisual handle filtered selection and CTA icons", () => {
+  const vis = [
+    { name: "alpha.txt", dir: false },
+    { name: "beta.txt", dir: false }
+  ];
+  const rawSel = new Set(["beta.txt", ".hidden.txt", "filtered-out.txt"]);
+  assert.deepEqual(filterVisibleSelectedEntries(vis, rawSel), [{ name: "beta.txt", dir: false }]);
+  assert.deepEqual(filterVisibleSelectedEntries(vis, new Set()), []);
+
+  assert.deepEqual(resolveTransferActionVisual("local", "remote-a", 2, "left"), {
+    icon: "upload.svg",
+    label: "Upload (2)"
+  });
+  assert.deepEqual(resolveTransferActionVisual("remote-a", "local", 0, "right"), {
+    icon: "download.svg",
+    label: "Download"
+  });
+  assert.deepEqual(resolveTransferActionVisual("remote-a", "remote-b", 3, "left"), {
+    icon: null,
+    label: "→ Send to remote-b (3)"
+  });
+  assert.deepEqual(resolveTransferActionVisual("local", "local", 1, "right"), {
+    icon: null,
+    label: "← Send to Local (1)"
+  });
 });

@@ -31,6 +31,7 @@ import {
   resolveContextForTerminal,
   resolveFocusedContext,
   checkFileTransferInstalled,
+  shouldRecheckFileTransferPresence,
   resolveFileTransferPill,
   findActiveSpaceTransferTab
 } from "./helpers.js";
@@ -40,6 +41,7 @@ export default class AgentQuota extends View {
     this.inFlight = new Set();
     this.hasFileTransfer = false;
     this.lastFtStatusTs = null;
+    this.lastFtCheckAt = 0;
     this.ftChecking = false;
     this.handle = cx.focus_handle();
     const p = initialProps ?? props() ?? {};
@@ -61,17 +63,23 @@ export default class AgentQuota extends View {
       }
       cx.timer.every(60000, cx => cx.notify());
     } else {
-      this.refreshFileTransferPresence(cx);
+      this.refreshFileTransferPresence(cx, true);
       this.refreshProviders(cx, PROVIDERS);
-      cx.timer.every(180000, cx => this.refreshProviders(cx, PROVIDERS));
+      cx.timer.every(180000, cx => {
+        this.refreshFileTransferPresence(cx, true);
+        this.refreshProviders(cx, PROVIDERS);
+      });
     }
   }
 
-  refreshFileTransferPresence(cx) {
-    if (this.ftChecking || (typeof checking === "function" && checking())) return;
-    this.ftChecking = true;
+  refreshFileTransferPresence(cx, force = false) {
     const ftStatus = shared("file-transfer.status");
     this.lastFtStatusTs = ftStatus?.updatedAt ?? null;
+    if (this.ftChecking || (typeof checking === "function" && checking())) return;
+    const now = Date.now();
+    if (!shouldRecheckFileTransferPresence({ lastCheckedAt: this.lastFtCheckAt, now, force })) return;
+    this.ftChecking = true;
+    this.lastFtCheckAt = now;
     cx.spawn(async cx2 => {
       try {
         const installed = await checkFileTransferInstalled(appHome(), readTextFile);
@@ -190,7 +198,7 @@ export default class AgentQuota extends View {
     const quotas = shared("agent.quotas") || {};
     const ftStatus = shared("file-transfer.status");
     if ((ftStatus?.updatedAt ?? null) !== this.lastFtStatusTs) {
-      this.refreshFileTransferPresence(cx);
+      this.refreshFileTransferPresence(cx, false);
     }
     const ftPillData = resolveFileTransferPill(this.hasFileTransfer, ftStatus);
     const ftPill = ftPillData

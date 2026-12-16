@@ -261,6 +261,12 @@ export function formatShortDate(ms) {
   return `${dd}.${mm} ${hh}:${min}`;
 }
 
+export function filterVisibleSelectedEntries(entries, selectedSet) {
+  const list = entries || [];
+  const selected = selectedSet instanceof Set ? selectedSet : new Set(selectedSet || []);
+  return list.filter(e => e?.name && selected.has(e.name));
+}
+
 export function resolveTransferActionLabel(sourceEndpoint, destEndpoint, count, side = "left") {
   const n = Number(count) || 0;
   const suffix = n > 0 ? ` (${n})` : "";
@@ -273,6 +279,18 @@ export function resolveTransferActionLabel(sourceEndpoint, destEndpoint, count, 
   const arrow = side === "right" ? "←" : "→";
   const targetName = destEndpoint === "local" ? "Local" : destEndpoint;
   return `${arrow} Send to ${targetName}${suffix}`;
+}
+
+export function resolveTransferActionVisual(sourceEndpoint, destEndpoint, count, side = "left") {
+  const n = Number(count) || 0;
+  const suffix = n > 0 ? ` (${n})` : "";
+  if (sourceEndpoint === "local" && destEndpoint !== "local") {
+    return { icon: "upload.svg", label: `Upload${suffix}` };
+  }
+  if (sourceEndpoint !== "local" && destEndpoint === "local") {
+    return { icon: "download.svg", label: `Download${suffix}` };
+  }
+  return { icon: null, label: resolveTransferActionLabel(sourceEndpoint, destEndpoint, count, side) };
 }
 
 export function findExistingTransferTab(spaceList, paneList) {

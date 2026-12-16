@@ -261,6 +261,16 @@ export async function checkFileTransferInstalled(appHomePath, readTextFileFn) {
   }
 }
 
+export function shouldRecheckFileTransferPresence({
+  lastCheckedAt = 0,
+  now = Date.now(),
+  throttleMs = 5000,
+  force = false
+} = {}) {
+  if (force || !lastCheckedAt || lastCheckedAt <= 0) return true;
+  return now - lastCheckedAt >= throttleMs;
+}
+
 export function resolveFileTransferPill(installed, status) {
   if (!installed) return null;
   if (status?.hasConflict) return { text: "⇅ !", tone: "working" };

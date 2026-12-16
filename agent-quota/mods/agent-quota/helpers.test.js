@@ -15,6 +15,7 @@ import {
   resolveFocusedContext,
   resolveContextForTerminal,
   checkFileTransferInstalled,
+  shouldRecheckFileTransferPresence,
   resolveFileTransferPill,
   findActiveSpaceTransferTab
 } from "./helpers.js";
@@ -917,4 +918,11 @@ test("file-transfer presence check and status pill resolve safely and ignore sta
     ),
     { spaceId: "s2", tabId: "t3" }
   );
+});
+
+test("shouldRecheckFileTransferPresence throttles updates while allowing initial and forced timer rechecks", () => {
+  assert.equal(shouldRecheckFileTransferPresence({ lastCheckedAt: 0, now: 1000 }), true);
+  assert.equal(shouldRecheckFileTransferPresence({ lastCheckedAt: 1000, now: 3500, throttleMs: 5000 }), false);
+  assert.equal(shouldRecheckFileTransferPresence({ lastCheckedAt: 1000, now: 6000, throttleMs: 5000 }), true);
+  assert.equal(shouldRecheckFileTransferPresence({ lastCheckedAt: 1000, now: 1200, throttleMs: 5000, force: true }), true);
 });

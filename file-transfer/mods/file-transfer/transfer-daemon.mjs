@@ -146,6 +146,15 @@ export async function startDaemonServer({
         lastClientPollAt = Date.now();
         const body = await readJsonBody(req);
         const transport = await registry.get(body.endpoint || "local");
+        const fromStr = String(body.from || "");
+        const toStr = String(body.to || "");
+        if (!body.overwrite && fromStr !== toStr && fromStr.toLowerCase() !== toStr.toLowerCase()) {
+          const dstStat = await transport.stat(body.to);
+          if (dstStat?.exists) {
+            writeJson(res, 409, { error: "Destination already exists", code: "EEXIST" });
+            return;
+          }
+        }
         const result = await transport.rename(body.from, body.to);
         writeJson(res, 200, result);
         return;
@@ -257,10 +266,10 @@ export async function startDaemonServer({
   return { server, lockInfo, queue, registry, close };
 }
 
-async function probeHealth(lockInfo, timeoutMs = 500) {
+async function probeHealth(lockInfo, timeoutMs = 500, fetchImpl = globalThis.fetch) {
   if (!lockInfo?.port || !lockInfo?.token) return null;
   try {
-    const res = await fetch(`http://127.0.0.1:${lockInfo.port}/health`, {
+    const res = await fetchImpl(`http://127.0.0.1:${lockInfo.port}/health`, {
       headers: { Authorization: `Bearer ${lockInfo.token}` },
       signal: AbortSignal.timeout(timeoutMs)
     });
@@ -287,17 +296,34 @@ function flushStdoutAndExit(text, code = 0) {
   });
 }
 
-async function runEnsure(lockfilePath) {
+function defaultSpawnDaemon(lockfilePath) {
+  const scriptPath = fileURLToPath(import.meta.url);
+  const child = spawn(process.execPath, [scriptPath, "--serve", lockfilePath], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true
+  });
+  child.unref();
+}
+
+export async function ensureDaemon(
+  lockfilePath,
+  {
+    expectedVersion = DAEMON_VERSION,
+    fetchImpl = globalThis.fetch,
+    spawnDaemon = defaultSpawnDaemon,
+    timeoutMs = 4000
+  } = {}
+) {
   const existing = await readLockfile(lockfilePath);
   if (existing) {
-    const health = await probeHealth(existing, 500);
-    if (health && health.version === DAEMON_VERSION) {
-      flushStdoutAndExit(`${JSON.stringify(existing)}\n`, 0);
-      return;
+    const health = await probeHealth(existing, 500, fetchImpl);
+    if (health && health.version === expectedVersion) {
+      return existing;
     }
-    if (health && health.version !== DAEMON_VERSION) {
+    if (health && health.version !== expectedVersion) {
       try {
-        await fetch(`http://127.0.0.1:${existing.port}/shutdown`, {
+        const res = await fetchImpl(`http://127.0.0.1:${existing.port}/shutdown`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${existing.token}`,
@@ -306,43 +332,48 @@ async function runEnsure(lockfilePath) {
           body: JSON.stringify({ force: false }),
           signal: AbortSignal.timeout(500)
         });
+        if (res && res.status === 409) {
+          // Existing older daemon is actively transferring; keep using it rather than racing on lockfile.
+          return existing;
+        }
       } catch {
-        // ignore if busy or unable to stop
+        // ignore if unable to stop
       }
     }
   }
 
-  const scriptPath = fileURLToPath(import.meta.url);
-  const child = spawn(process.execPath, [scriptPath, "--serve", lockfilePath], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true
-  });
-  child.unref();
+  await spawnDaemon(lockfilePath);
 
-  const deadline = Date.now() + 4000;
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 50));
     const fresh = await readLockfile(lockfilePath);
     if (!fresh) continue;
     if (existing && fresh.token === existing.token && fresh.pid === existing.pid) {
-      const h = await probeHealth(fresh, 500);
-      if (h && h.version === DAEMON_VERSION) {
-        flushStdoutAndExit(`${JSON.stringify(fresh)}\n`, 0);
-        return;
+      const h = await probeHealth(fresh, 500, fetchImpl);
+      if (h && h.version === expectedVersion) {
+        return fresh;
       }
       continue;
     }
-    const health = await probeHealth(fresh, 500);
-    if (health && health.version === DAEMON_VERSION) {
-      flushStdoutAndExit(`${JSON.stringify(fresh)}\n`, 0);
-      return;
+    const health = await probeHealth(fresh, 500, fetchImpl);
+    if (health && health.version === expectedVersion) {
+      return fresh;
     }
   }
 
-  process.stderr.write("Timed out waiting for file-transfer daemon startup\n", () => {
-    process.exit(1);
-  });
+  throw new Error("Timed out waiting for file-transfer daemon startup");
+}
+
+async function runEnsure(lockfilePath) {
+  try {
+    const lockInfo = await ensureDaemon(lockfilePath);
+    flushStdoutAndExit(`${JSON.stringify(lockInfo)}\n`, 0);
+  } catch (err) {
+    process.stderr.write(`${String(err?.message || err)}\n`, () => {
+      process.exit(1);
+    });
+  }
 }
 
 async function runServe(lockfilePath) {

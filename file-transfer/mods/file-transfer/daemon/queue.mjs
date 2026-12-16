@@ -552,10 +552,21 @@ export class TransferQueue {
           }
           if (policy === "rename") {
             const parentDir = parentEndpointPath(targetFilePath) || job.destDir;
+            const origBase = basenameEndpointPath(targetFilePath);
             const listRes = await dstTransport.list(parentDir, true);
             const existingSet = new Set((listRes.entries || []).map(e => e.name));
-            const newName = nextConflictName(basenameEndpointPath(targetFilePath), existingSet);
-            targetFilePath = joinEndpointPath(parentDir, newName, job.destEndpoint);
+            let newName = nextConflictName(origBase, existingSet);
+            let candidatePath = joinEndpointPath(parentDir, newName, job.destEndpoint);
+            if (listRes.truncated) {
+              for (let probe = 0; probe < 1000; probe++) {
+                const probeStat = await dstTransport.stat(candidatePath);
+                if (!probeStat?.exists) break;
+                existingSet.add(newName);
+                newName = nextConflictName(origBase, existingSet);
+                candidatePath = joinEndpointPath(parentDir, newName, job.destEndpoint);
+              }
+            }
+            targetFilePath = candidatePath;
           }
         }
 

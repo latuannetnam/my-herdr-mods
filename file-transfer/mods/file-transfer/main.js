@@ -44,6 +44,8 @@ import {
   formatElapsed,
   formatShortDate,
   resolveTransferActionLabel,
+  resolveTransferActionVisual,
+  filterVisibleSelectedEntries,
   findExistingTransferTab,
   shouldRedirectOverlayToExistingTab
 } from "./helpers.js";
@@ -100,7 +102,7 @@ export default class FileTransfer extends View {
     this.openPopup = null;
     this.inlinePrompt = null;
     this.deleteConfirm = null;
-    this.inputFocusedCount = 0;
+    this.focusedInputs = new Set();
     this.lastEventSeq = 0;
     this.lastLaunchTs = 0;
     this.pollingPaused = false;
@@ -150,13 +152,13 @@ export default class FileTransfer extends View {
       prompt: InputState.new({ placeholder: "Name…" })
     };
 
-    for (const st of Object.values(this.inputs)) {
+    for (const [inputKey, st] of Object.entries(this.inputs)) {
       st.on("focus", (_e, cx2) => {
-        this.inputFocusedCount += 1;
+        this.focusedInputs.add(inputKey);
         cx2.notify();
       });
       st.on("blur", (_e, cx2) => {
-        this.inputFocusedCount = Math.max(0, this.inputFocusedCount - 1);
+        this.focusedInputs.delete(inputKey);
         cx2.notify();
       });
     }
@@ -545,6 +547,11 @@ export default class FileTransfer extends View {
     cx.notify();
   }
 
+  blurInput(inputKey) {
+    this.inputs[inputKey]?.blur();
+    this.focusedInputs.delete(inputKey);
+  }
+
   openInlinePrompt(side, kind, initialValue = "", targetName = null) {
     this.deleteConfirm = null;
     this.inlinePrompt = { side, kind, targetName };
@@ -573,7 +580,7 @@ export default class FileTransfer extends View {
         });
       }
       this.inlinePrompt = null;
-      this.inputs.prompt.blur();
+      this.blurInput("prompt");
       this.handle.focus();
       await this.refreshPane(side, cx);
     } catch (err) {
@@ -610,10 +617,11 @@ export default class FileTransfer extends View {
 
   async submitPathEdit(side, cx) {
     const pane = this.panes[side];
-    const input = side === "left" ? this.inputs.leftPath : this.inputs.rightPath;
+    const inputKey = side === "left" ? "leftPath" : "rightPath";
+    const input = this.inputs[inputKey];
     const nextPath = input.value().trim();
     pane.pathEditOpen = false;
-    input.blur();
+    this.blurInput(inputKey);
     this.handle.focus();
     if (nextPath) {
       pane.path = nextPath;
@@ -628,7 +636,19 @@ export default class FileTransfer extends View {
     const tmp = this.panes.left;
     this.panes.left = this.panes.right;
     this.panes.right = tmp;
+    this.panes.left.pathEditOpen = false;
+    this.panes.right.pathEditOpen = false;
+    this.inlinePrompt = null;
+    this.deleteConfirm = null;
+    this.blurInput("prompt");
+    this.blurInput("leftPath");
+    this.blurInput("rightPath");
+    this.inputs.leftPath.set_value(this.panes.left.path || "");
+    this.inputs.rightPath.set_value(this.panes.right.path || "");
+    this.inputs.leftFilter.set_value(this.panes.left.filterQuery || "");
+    this.inputs.rightFilter.set_value(this.panes.right.filterQuery || "");
     this.activeSide = this.activeSide === "left" ? "right" : "left";
+    this.handle.focus();
     this.persistPaneState();
     cx.notify();
   }
@@ -694,7 +714,7 @@ export default class FileTransfer extends View {
       }
       if (this.inlinePrompt) {
         this.inlinePrompt = null;
-        this.inputs.prompt.blur();
+        this.blurInput("prompt");
         this.handle.focus();
         cx.notify();
         cx.stop_propagation();
@@ -702,14 +722,14 @@ export default class FileTransfer extends View {
       }
       if (this.deleteConfirm) {
         this.deleteConfirm = null;
+        this.handle.focus();
         cx.notify();
         cx.stop_propagation();
         return;
       }
       if (activePane.pathEditOpen) {
         activePane.pathEditOpen = false;
-        const inp = this.activeSide === "left" ? this.inputs.leftPath : this.inputs.rightPath;
-        inp.blur();
+        this.blurInput(this.activeSide === "left" ? "leftPath" : "rightPath");
         this.handle.focus();
         cx.notify();
         cx.stop_propagation();
@@ -718,9 +738,9 @@ export default class FileTransfer extends View {
       if (activePane.filterOpen) {
         activePane.filterOpen = false;
         activePane.filterQuery = "";
-        const finp = this.activeSide === "left" ? this.inputs.leftFilter : this.inputs.rightFilter;
-        finp.set_value("");
-        finp.blur();
+        const finpKey = this.activeSide === "left" ? "leftFilter" : "rightFilter";
+        this.inputs[finpKey].set_value("");
+        this.blurInput(finpKey);
         this.handle.focus();
         cx.notify();
         cx.stop_propagation();
@@ -733,7 +753,7 @@ export default class FileTransfer extends View {
       }
     }
 
-    if (this.inputFocusedCount > 0) return;
+    if (this.focusedInputs.size > 0) return;
 
     if (key === "tab") {
       this.activeSide = this.activeSide === "left" ? "right" : "left";
@@ -743,8 +763,9 @@ export default class FileTransfer extends View {
       cx.spawn(async cx2 => this.enqueueSelected(this.activeSide, cx2));
       cx.stop_propagation();
     } else if (key === "f2") {
-      if (activePane.selected.size === 1) {
-        const [only] = [...activePane.selected];
+      const visibleSelected = filterVisibleSelectedEntries(this.visibleEntries(this.activeSide), activePane.selected);
+      if (visibleSelected.length === 1) {
+        const only = visibleSelected[0].name;
         this.openInlinePrompt(this.activeSide, "rename", only, only);
         cx.notify();
       }
@@ -767,11 +788,14 @@ export default class FileTransfer extends View {
       cx.stop_propagation();
     } else if (ks === "ctrl-f" || ks === "cmd-f") {
       activePane.filterOpen = !activePane.filterOpen;
-      const finp = this.activeSide === "left" ? this.inputs.leftFilter : this.inputs.rightFilter;
+      const finpKey = this.activeSide === "left" ? "leftFilter" : "rightFilter";
+      const finp = this.inputs[finpKey];
       if (activePane.filterOpen) finp.focus();
       else {
         activePane.filterQuery = "";
         finp.set_value("");
+        this.blurInput(finpKey);
+        this.handle.focus();
       }
       cx.notify();
       cx.stop_propagation();
@@ -1275,8 +1299,9 @@ export default class FileTransfer extends View {
         .on_click(handler)
         .child(svg(iconPath).size(12).text_color(active ? t.foreground : t.muted));
 
+    const filterInputKey = side === "left" ? "leftFilter" : "rightFilter";
     const pathInputState = side === "left" ? this.inputs.leftPath : this.inputs.rightPath;
-    const filterInputState = side === "left" ? this.inputs.leftFilter : this.inputs.rightFilter;
+    const filterInputState = this.inputs[filterInputKey];
 
     const navBar = h_flex()
       .h(32)
@@ -1351,6 +1376,8 @@ export default class FileTransfer extends View {
           } else {
             pane.filterQuery = "";
             filterInputState.set_value("");
+            this.blurInput(filterInputKey);
+            this.handle.focus();
           }
           cx.notify();
         })
@@ -1378,8 +1405,9 @@ export default class FileTransfer extends View {
           .child(".*")
       );
 
-    const selCount = pane.selected.size;
-    const ctaLabel = resolveTransferActionLabel(pane.endpoint, other.endpoint, selCount, side);
+    const visibleSelected = filterVisibleSelectedEntries(vis, pane.selected);
+    const selCount = visibleSelected.length;
+    const ctaVisual = resolveTransferActionVisual(pane.endpoint, other.endpoint, selCount, side);
     const smallActionBtn = (id, text, enabled, handler) =>
       h_flex()
         .id(id)
@@ -1411,6 +1439,7 @@ export default class FileTransfer extends View {
           .flex_none()
           .h(22)
           .px(9)
+          .gap(5)
           .items_center()
           .rounded(4)
           .cursor_pointer()
@@ -1419,14 +1448,22 @@ export default class FileTransfer extends View {
           .bg(selCount > 0 ? t.solid : t.surface)
           .text_color(selCount > 0 ? t.solid_foreground : t.dim)
           .when(selCount > 0, el => el.on_click((_e, cx) => cx.spawn(async cx2 => this.enqueueSelected(side, cx2))))
-          .child(ctaLabel)
+          .when(Boolean(ctaVisual.icon), el =>
+            el.child(
+              svg(`mods/file-transfer/${ctaVisual.icon}`)
+                .size(12)
+                .flex_none()
+                .text_color(selCount > 0 ? t.solid_foreground : t.dim)
+            )
+          )
+          .child(ctaVisual.label)
       )
       .child(smallActionBtn(`ft-mkdir-${side}`, "+ Folder", Boolean(pane.path), (_e, cx) => {
         this.openInlinePrompt(side, "mkdir", "");
         cx.notify();
       }))
       .child(smallActionBtn(`ft-rename-${side}`, "Rename", selCount === 1, (_e, cx) => {
-        const [only] = [...pane.selected];
+        const only = visibleSelected[0].name;
         this.openInlinePrompt(side, "rename", only, only);
         cx.notify();
       }))
@@ -1437,7 +1474,7 @@ export default class FileTransfer extends View {
       .child(div().flex_1())
       .child(
         smallActionBtn(`ft-copy-${side}`, "Copy Path", Boolean(pane.path), (_e, cx) => {
-          const target = selCount === 1 ? joinEndpointPath(pane.path, [...pane.selected][0], pane.endpoint) : pane.path;
+          const target = selCount === 1 ? joinEndpointPath(pane.path, visibleSelected[0].name, pane.endpoint) : pane.path;
           cx.write_to_clipboard(target);
           this.statusLineNote = `Copied: ${target}`;
           cx.notify();
@@ -1503,7 +1540,7 @@ export default class FileTransfer extends View {
                 .hover(s => s.bg(t.hover))
                 .on_click((_e, cx) => {
                   this.inlinePrompt = null;
-                  this.inputs.prompt.blur();
+                  this.blurInput("prompt");
                   this.handle.focus();
                   cx.notify();
                 })
@@ -1642,6 +1679,7 @@ export default class FileTransfer extends View {
           .hover(s => s.bg(t.hover))
           .on_mouse_down("left", (e, cx) => {
             this.activeSide = side;
+            this.handle.focus();
             if (e.click_count >= 2 && pane.parent) {
               pane.path = pane.parent;
               pane.selected = new Set();
@@ -1671,6 +1709,7 @@ export default class FileTransfer extends View {
           .hover(s => s.bg(selected ? t.selected : t.hover))
           .on_mouse_down("left", (e, cx) => {
             this.activeSide = side;
+            this.handle.focus();
             if (e.click_count >= 2 && (entry.dir || entry.targetDir)) {
               pane.path = joinEndpointPath(pane.path, entry.name, pane.endpoint);
               pane.selected = new Set();
@@ -1776,6 +1815,11 @@ export default class FileTransfer extends View {
           .flex_1()
           .min_h(0)
           .overflow_y_scrollbar()
+          .on_mouse_down("left", (_e, cx) => {
+            this.activeSide = side;
+            this.handle.focus();
+            cx.notify();
+          })
           .on_drop((event, cx) => cx.spawn(async cx2 => this.handleDrop(side, event.paths, cx2)))
           .children(rows)
           .when(Boolean(pane.error) || (rows.length === 0 && !pane.loading), el =>

@@ -202,32 +202,52 @@ async function main() {
       console.log("SKIP Scenario 3: --single-remote passed");
     }
 
-    // 4. Real-machine Pause / Resume (using 24 MB file for reliable mid-stream catch)
+    // 4. Real-machine Pause / Resume (non-vacuous: retries at 64 MB if 24 MB completes before pause)
+    let cancelPayloadPath = null;
     {
-      const prSize = 24 * 1024 * 1024;
-      const prBuf = crypto.randomBytes(prSize);
-      const prHash = sha256Buf(prBuf);
-      const prLocal = path.join(localSrc, "pause-24mb.bin");
-      await fs.writeFile(prLocal, prBuf);
-      const dstPause = joinEndpointPath(rA.base, "s4-pause", remoteA);
-      await client.mkdir({ endpoint: remoteA, path: dstPause });
+      let pausedBytes = null;
+      let passedPauseResume = false;
+      for (const sizeMb of [24, 64]) {
+        const prSize = sizeMb * 1024 * 1024;
+        const prBuf = crypto.randomBytes(prSize);
+        const prHash = sha256Buf(prBuf);
+        const prName = `pause-${sizeMb}mb.bin`;
+        const prLocal = path.join(localSrc, prName);
+        cancelPayloadPath = prLocal;
+        await fs.writeFile(prLocal, prBuf);
+        const dstPause = joinEndpointPath(rA.base, `s4-pause-${sizeMb}mb`, remoteA);
+        await client.mkdir({ endpoint: remoteA, path: dstPause });
 
-      const { jobIds } = await client.enqueue({
-        items: [{ sourceEndpoint: "local", sourcePath: prLocal, destEndpoint: remoteA, destDir: dstPause, kind: "file" }],
-        conflictPolicy: "overwrite"
-      });
-      const jobId = jobIds[0];
-      const running = await waitForJob(
-        client,
-        jobId,
-        j => (j.status === "running" && j.transferredBytes > 0) || j.status === "completed",
-        60_000,
-        10
-      );
-      if (running.status !== "completed") {
+        const { jobIds } = await client.enqueue({
+          items: [{ sourceEndpoint: "local", sourcePath: prLocal, destEndpoint: remoteA, destDir: dstPause, kind: "file" }],
+          conflictPolicy: "overwrite"
+        });
+        const jobId = jobIds[0];
+        const running = await waitForJob(
+          client,
+          jobId,
+          j => (j.status === "running" && j.transferredBytes > 0) || j.status === "completed",
+          60_000,
+          10
+        );
+        if (running.status === "completed") {
+          continue;
+        }
         await client.queueAction({ action: "pause", jobId });
-        await waitForJob(client, jobId, j => j.status === "paused", 30_000, 20);
-        const destFile = joinEndpointPath(dstPause, "pause-24mb.bin", remoteA);
+        const afterPause = await waitForJob(
+          client,
+          jobId,
+          j => j.status === "paused" || j.status === "completed",
+          30_000,
+          20
+        );
+        if (afterPause.status === "completed") {
+          continue;
+        }
+        assert.equal(afterPause.status, "paused");
+        pausedBytes = afterPause.transferredBytes;
+
+        const destFile = joinEndpointPath(dstPause, prName, remoteA);
         const partStat = await rA.tr.stat(`${destFile}.herdr-part`);
         assert.equal(partStat.exists, true, "Expected .herdr-part to exist on remote while paused");
         const finalStat = await rA.tr.stat(destFile);
@@ -236,39 +256,65 @@ async function main() {
         await client.queueAction({ action: "resume", jobId });
         const done = await waitForJob(client, jobId, j => j.status === "completed" || j.status === "failed");
         assert.equal(done.status, "completed", done.error || "Pause/Resume job failed");
+        assert.equal(await sha256RemoteFile(rA.tr, destFile), prHash);
+        const partAfter = await rA.tr.stat(`${destFile}.herdr-part`);
+        assert.equal(partAfter.exists, false);
+        passedPauseResume = true;
+        break;
       }
-      const destFile = joinEndpointPath(dstPause, "pause-24mb.bin", remoteA);
-      assert.equal(await sha256RemoteFile(rA.tr, destFile), prHash);
-      const partAfter = await rA.tr.stat(`${destFile}.herdr-part`);
-      assert.equal(partAfter.exists, false);
-      console.log("PASS Scenario 4: Real-machine Pause / Resume");
+      assert.equal(passedPauseResume, true, "Transfer completed too fast at 24 MB and 64 MB to exercise real Pause/Resume");
+      console.log(`PASS Scenario 4: Real-machine Pause / Resume (paused at ${pausedBytes} bytes)`);
     }
 
-    // 5. Real-machine Cancel
+    // 5. Real-machine Cancel (non-vacuous: retries at 64 MB if initial payload completes before cancel)
     {
-      const cancelLocal = path.join(localSrc, "pause-24mb.bin");
-      const dstCancel = joinEndpointPath(rA.base, "s5-cancel", remoteA);
-      await client.mkdir({ endpoint: remoteA, path: dstCancel });
-      const { jobIds } = await client.enqueue({
-        items: [{ sourceEndpoint: "local", sourcePath: cancelLocal, destEndpoint: remoteA, destDir: dstCancel, kind: "file" }],
-        conflictPolicy: "overwrite"
-      });
-      const jobId = jobIds[0];
-      const mid = await waitForJob(
-        client,
-        jobId,
-        j => (j.status === "running" && j.transferredBytes > 0) || j.status === "completed",
-        60_000,
-        10
-      );
-      if (mid.status !== "completed") {
+      let cancelledBytes = null;
+      let passedCancel = false;
+      const cancelName64 = path.join(localSrc, "cancel-64mb.bin");
+      const candidates = [cancelPayloadPath || path.join(localSrc, "pause-24mb.bin"), cancelName64];
+      for (const candidatePath of candidates) {
+        if (candidatePath === cancelName64) {
+          await fs.writeFile(cancelName64, crypto.randomBytes(64 * 1024 * 1024));
+        }
+        const cancelName = path.basename(candidatePath);
+        const dstCancel = joinEndpointPath(rA.base, `s5-cancel-${cancelName}`, remoteA);
+        await client.mkdir({ endpoint: remoteA, path: dstCancel });
+        const { jobIds } = await client.enqueue({
+          items: [{ sourceEndpoint: "local", sourcePath: candidatePath, destEndpoint: remoteA, destDir: dstCancel, kind: "file" }],
+          conflictPolicy: "overwrite"
+        });
+        const jobId = jobIds[0];
+        const mid = await waitForJob(
+          client,
+          jobId,
+          j => (j.status === "running" && j.transferredBytes > 0) || j.status === "completed",
+          60_000,
+          10
+        );
+        if (mid.status === "completed") {
+          continue;
+        }
         await client.queueAction({ action: "cancel", jobId });
-        await waitForJob(client, jobId, j => j.status === "cancelled", 30_000, 20);
-        const destFile = joinEndpointPath(dstCancel, "pause-24mb.bin", remoteA);
+        const afterCancel = await waitForJob(
+          client,
+          jobId,
+          j => j.status === "cancelled" || j.status === "completed",
+          30_000,
+          20
+        );
+        if (afterCancel.status === "completed") {
+          continue;
+        }
+        assert.equal(afterCancel.status, "cancelled");
+        cancelledBytes = afterCancel.transferredBytes;
+        const destFile = joinEndpointPath(dstCancel, cancelName, remoteA);
         assert.equal((await rA.tr.stat(`${destFile}.herdr-part`)).exists, false);
         assert.equal((await rA.tr.stat(destFile)).exists, false);
+        passedCancel = true;
+        break;
       }
-      console.log("PASS Scenario 5: Real-machine Cancel cleanup");
+      assert.equal(passedCancel, true, "Transfer completed too fast to exercise real Cancel");
+      console.log(`PASS Scenario 5: Real-machine Cancel cleanup (cancelled at ${cancelledBytes} bytes)`);
     }
 
     // 6. Real-machine Conflicts (overwrite, skip, rename, ask+applyAll) & Folder Merge

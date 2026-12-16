@@ -23,7 +23,7 @@ import {
 } from "./daemon/transports.mjs";
 import { TransferQueue } from "./daemon/queue.mjs";
 import { createDaemonClient } from "./daemon-client.js";
-import { DAEMON_VERSION, startDaemonServer } from "./transfer-daemon.mjs";
+import { DAEMON_VERSION, startDaemonServer, ensureDaemon } from "./transfer-daemon.mjs";
 
 function sha256Hex(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -1296,6 +1296,124 @@ test("REMOTE_AGENT_PY handles resumed PUT (offset > 0) without closed-file error
     assert.deepEqual(await fs.readFile(dest), full);
   } finally {
     child.kill();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("/fs/rename rejects existing destination with 409 EEXIST unless overwrite is set, while allowing case-only rename", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-rename-409-"));
+  const lockfile = path.join(tmpDir, "daemon.lock");
+  const queueFile = path.join(tmpDir, "queue.json");
+  const daemon = await startDaemonServer({ lockfilePath: lockfile, queueFilePath: queueFile, idleTimeoutMs: 0 });
+  try {
+    const client = createDaemonClient({ port: daemon.lockInfo.port, token: daemon.lockInfo.token });
+    const aPath = path.join(tmpDir, "a.txt");
+    const bPath = path.join(tmpDir, "b.txt");
+    const cPath = path.join(tmpDir, "c.txt");
+    await fs.writeFile(aPath, "alpha");
+    await fs.writeFile(bPath, "beta");
+
+    await assert.rejects(
+      () => client.rename({ endpoint: "local", from: aPath, to: bPath }),
+      err => err?.status === 409 && err?.code === "EEXIST"
+    );
+    assert.equal(await fs.readFile(aPath, "utf8"), "alpha");
+    assert.equal(await fs.readFile(bPath, "utf8"), "beta");
+
+    await client.rename({ endpoint: "local", from: aPath, to: cPath });
+    assert.equal(await fs.readFile(cPath, "utf8"), "alpha");
+    await assert.rejects(() => fs.stat(aPath));
+  } finally {
+    await daemon.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TransferQueue conflictPolicy=rename probes stat() when list() is truncated", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-trunc-rename-"));
+  const srcDir = path.join(tmpDir, "src");
+  const dstDir = path.join(tmpDir, "dst");
+  const queueFile = path.join(tmpDir, "queue.json");
+  await fs.mkdir(srcDir, { recursive: true });
+  await fs.mkdir(dstDir, { recursive: true });
+
+  let queue;
+  try {
+    await fs.writeFile(path.join(srcDir, "target.txt"), "new-payload");
+    await fs.writeFile(path.join(dstDir, "target.txt"), "orig-0");
+    await fs.writeFile(path.join(dstDir, "target (1).txt"), "orig-1");
+
+    const registry = new TransportRegistry();
+    const origList = registry.local.list.bind(registry.local);
+    registry.local.list = async (dirPath, showHidden) => {
+      const res = await origList(dirPath, showHidden);
+      if (path.resolve(dirPath) === path.resolve(dstDir)) {
+        return {
+          ...res,
+          truncated: true,
+          // Simulate target (1).txt falling beyond the 5,000-entry list cap
+          entries: res.entries.filter(e => e.name === "target.txt")
+        };
+      }
+      return res;
+    };
+
+    queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    const { jobIds } = queue.enqueue(
+      [{ sourceEndpoint: "local", sourcePath: path.join(srcDir, "target.txt"), destEndpoint: "local", destDir: dstDir, kind: "file" }],
+      "rename"
+    );
+    await waitUntil(() => queue.snapshot().jobs[0]?.status === "completed");
+
+    assert.equal(await fs.readFile(path.join(dstDir, "target.txt"), "utf8"), "orig-0");
+    assert.equal(await fs.readFile(path.join(dstDir, "target (1).txt"), "utf8"), "orig-1");
+    assert.equal(await fs.readFile(path.join(dstDir, "target (2).txt"), "utf8"), "new-payload");
+  } finally {
+    await queue?.flushToDisk().catch(() => {});
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ensureDaemon returns existing busy lockfile without spawning on HTTP 409 during version mismatch", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-ensure-409-"));
+  const lockfile = path.join(tmpDir, "daemon.lock");
+  const busyLock = { pid: 424242, port: 59999, token: "busy-tok", version: "0.9.0", startedAt: 1000 };
+  await fs.writeFile(lockfile, JSON.stringify(busyLock), "utf8");
+
+  let spawned = false;
+  let shutdownCalled = false;
+  const fakeFetch = async (url, init = {}) => {
+    if (url.endsWith("/health")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, version: "0.9.0" })
+      };
+    }
+    if (url.endsWith("/shutdown")) {
+      shutdownCalled = true;
+      assert.equal(init.method, "POST");
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({ error: "Transfers are active", code: "BUSY" })
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  try {
+    const chosen = await ensureDaemon(lockfile, {
+      expectedVersion: "9.9.9",
+      fetchImpl: fakeFetch,
+      spawnDaemon: () => {
+        spawned = true;
+      }
+    });
+    assert.equal(shutdownCalled, true);
+    assert.equal(spawned, false);
+    assert.deepEqual(chosen, busyLock);
+  } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

@@ -24,6 +24,7 @@ import {
   classifyLink,
   probeFolderTarget,
   checkFileTransferInstalled,
+  shouldRecheckFileTransferPresence,
   buildTransferLaunchPayload,
   findActiveSpaceTransferTab
 } from "./helpers.js";
@@ -70,18 +71,25 @@ export default class Files extends View {
     this.isMarkdown = false; this.viewMode = "preview"; this.rawText = null;
     this.hasFileTransfer = false;
     this.lastFtStatusTs = null;
+    this.lastFtCheckAt = 0;
     this.ftChecking = false;
     if (typeof checking === "function" && checking()) return;
-    this.refreshFileTransferPresence(cx);
+    this.refreshFileTransferPresence(cx, true);
     this.refresh(cx);
-    cx.timer.every(10000, cx => this.refresh(cx));
+    cx.timer.every(10000, cx => {
+      this.refreshFileTransferPresence(cx, true);
+      this.refresh(cx);
+    });
   }
 
-  refreshFileTransferPresence(cx) {
-    if (this.ftChecking || (typeof checking === "function" && checking())) return;
-    this.ftChecking = true;
+  refreshFileTransferPresence(cx, force = false) {
     const ftStatus = shared("file-transfer.status");
     this.lastFtStatusTs = ftStatus?.updatedAt ?? null;
+    if (this.ftChecking || (typeof checking === "function" && checking())) return;
+    const now = Date.now();
+    if (!shouldRecheckFileTransferPresence({ lastCheckedAt: this.lastFtCheckAt, now, force })) return;
+    this.ftChecking = true;
+    this.lastFtCheckAt = now;
     cx.spawn(async cx2 => {
       try {
         const installed = await checkFileTransferInstalled(appHome(), readTextFile);
@@ -300,7 +308,7 @@ export default class Files extends View {
     if (key() !== this.context?.key) this.refresh(cx);
     const ftStatus = shared("file-transfer.status");
     if ((ftStatus?.updatedAt ?? null) !== this.lastFtStatusTs) {
-      this.refreshFileTransferPresence(cx);
+      this.refreshFileTransferPresence(cx, false);
     }
     const t = theme();
     return v_flex().id("files").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
