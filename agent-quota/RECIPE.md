@@ -11,6 +11,7 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
 - **Status bar (`28px` high, `14px` horizontal padding, `t.chrome` background, `1px` top border in `t.border`, `11.8px` text in `t.muted`):**
   - Left: active machine icon (`server.svg` or `monitor.svg`, `13px`) + machine name (`"This computer"` or remote host), git branch icon (`branch.svg`) + branch name, and agent count (`6px` dot + `"N agents"`, plus `"· M needs you"` in `t.blocked` when any agent is blocked).
   - Right: a horizontal strip of compact pills (`20px` high, `7px` horizontal padding, `6px` gap, `5px` radius, `t.surface` fill, `1px` `t.border` border) followed by the palette shortcut hint (`Ctrl+Shift+P  commands` in `t.dim`):
+    - Optional **File Transfer pill** (rendered only when `mods/file-transfer/mod.json` exists in `appHome()`): `6px` dot + `⇅` (`t.dim`) when idle, `⇅ <pct>%` (`t.working`) during active/queued transfers, `⇅ !` (`t.working`) on conflict, or `⇅ Err` (`t.blocked`) on failure. Clicking focuses the active space's existing `file-transfer` Tab if open, or opens the `file-transfer` Overlay Window.
     - Focused Session Context pill when the live agent has an `agy.ctx` or `codex.ctx` reading. A `6px` status dot precedes `Ctx 14% · 84k` or `Ctx Compacted` in `t.done`. Click to open the Session Context popup for that terminal.
     - Antigravity pill: `6px` status dot + `AGY G:93/61% · 3P:100/51%` (showing 5-hour / weekly remaining percentages for Gemini and Claude/GPT groups, collapsing `100/100%` to `100%`).
     - Codex pill: `6px` status dot + `Codex 100/88%` (showing 5-hour / weekly remaining percentages).
@@ -45,6 +46,7 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
 - **Parallel zero-token polling:**
   - Status bar instance polls all registered providers concurrently (`Promise.allSettled`) on startup and every `180,000ms` (3 minutes), storing normalized state in `shared("agent.quotas")`.
   - If a refresh fails after a valid snapshot was already fetched, `mergeProviderResult` keeps the previous `snapshot` on screen while recording `status: "error"` and showing a subtle warning line in the popup.
+- **Optional File Transfer integration:** `init()` and `shared("file-transfer.status")` changes call `checkFileTransferInstalled(appHome(), readTextFile)` to check whether `mods/file-transfer/mod.json` is present on disk (ignoring stale `shared("file-transfer.status")` data when absent). Clicking the pill runs `tab.select` for an active-space `file-transfer` Tab or `openOverlay({ mod: "file-transfer", kind: "window", key: "file-transfer", width: 0.86, height: 0.84 })`.
 - **Targeted popup navigation:**
   - Clicking the `AGY` status bar pill opens the popup directly on the `AGY` tab (`props: { tab: "agy" }`); clicking the `Codex` pill opens it on the `Codex` tab (`props: { tab: "codex" }`).
   - Clicking `All`, `AGY`, or `Codex` inside the popup switches tabs immediately. Clicking `↻ Refresh` refreshes all providers on `All` or only the selected provider on a provider tab. Pressing `Escape` or clicking `✕` closes the popup.

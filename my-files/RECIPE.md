@@ -12,6 +12,7 @@ This file is the brief: enough to build Markdown Files from an empty folder. The
 - **Header bar (`42px` high, `14px` horizontal padding, `1px` bottom border):**
   - When viewing a file: a `20px` `←` back button on the left (`t.muted`), `"Files"` in semibold, the relative file path truncated on the right (`12px`, `t.dim`), and—for Markdown files—a segmented `Preview | Raw` pill switch (`2px` padding, `6px` radius, `t.surface` frame, active pill in `t.selected` + `t.foreground`, inactive in `t.muted`, `11px` text).
   - When browsing the tree: `"Files"` on the left and the root folder's basename on the right (`12px`, `t.dim`).
+  - Optional `22×22px` `⇅` header button (rendered only when `mods/file-transfer/mod.json` exists in `appHome()`): opens or focuses **File Transfer** pre-targeted to the current pane's folder (`Local` on the left pane, or remote machine on the right pane).
 - **File tree (`6px` padding, vertical scrollbar):**
   - `28px` rows indented by `8 + depth * 18` px, `7px` rounded hover highlight (`t.hover`), `12px` chevron icon for folders (`t.dim`), `14px` folder/file icon (`t.muted`), truncated filename, and right-aligned `11px` git status badge (`A` in `t.ansi2`, `D`/`U` in `t.ansi1`, `M` in `t.blocked`).
 - **File viewer (replaces the tree when a file is selected):**
@@ -28,6 +29,7 @@ This file is the brief: enough to build Markdown Files from an empty folder. The
   - `#anchor` or empty links are ignored safely.
   - `http://`, `https://`, and `mailto:` links open in the system browser (`rundll32 url.dll,FileProtocolHandler` on Windows, `open` on macOS, `xdg-open` on Linux).
   - Relative workspace links resolve against the current file's directory, normalize `.` and `..` (including percent-encoded slashes), reject paths that escape above the workspace root, and either open the target file (expanding its parent folders) or expand and reveal the target directory in the tree.
+- **Optional File Transfer handoff:** Checks `mods/file-transfer/mod.json` via `readTextFile` in `init()` (guarded by `checking()`) and on `shared("file-transfer.status")` updates. Clicking `⇅` writes `{ side, endpoint, path, ts }` to `shared("file-transfer.launch")`, then focuses the active space's `file-transfer` Tab (`tab.select`) if open or opens the `file-transfer` Overlay Window.
 - Agent status does not alter this panel; it strictly reads the filesystem and git status without writing to files or terminals.
 
 ## Built from

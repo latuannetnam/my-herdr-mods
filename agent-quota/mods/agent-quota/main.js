@@ -2,6 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   spaces,
+  panes,
   agents,
   focused,
   terminals,
@@ -10,6 +11,8 @@ import {
   window,
   keys,
   exec,
+  appHome,
+  readTextFile,
   checking,
   shared,
   setShared,
@@ -26,12 +29,18 @@ import {
   mergeProviderResult,
   resolveActiveTab,
   resolveContextForTerminal,
-  resolveFocusedContext
+  resolveFocusedContext,
+  checkFileTransferInstalled,
+  resolveFileTransferPill,
+  findActiveSpaceTransferTab
 } from "./helpers.js";
 
 export default class AgentQuota extends View {
   init(initialProps, cx) {
     this.inFlight = new Set();
+    this.hasFileTransfer = false;
+    this.lastFtStatusTs = null;
+    this.ftChecking = false;
     this.handle = cx.focus_handle();
     const p = initialProps ?? props() ?? {};
     this.lastPropTab = p.tab;
@@ -52,9 +61,28 @@ export default class AgentQuota extends View {
       }
       cx.timer.every(60000, cx => cx.notify());
     } else {
+      this.refreshFileTransferPresence(cx);
       this.refreshProviders(cx, PROVIDERS);
       cx.timer.every(180000, cx => this.refreshProviders(cx, PROVIDERS));
     }
+  }
+
+  refreshFileTransferPresence(cx) {
+    if (this.ftChecking || (typeof checking === "function" && checking())) return;
+    this.ftChecking = true;
+    const ftStatus = shared("file-transfer.status");
+    this.lastFtStatusTs = ftStatus?.updatedAt ?? null;
+    cx.spawn(async cx2 => {
+      try {
+        const installed = await checkFileTransferInstalled(appHome(), readTextFile);
+        if (installed !== this.hasFileTransfer) {
+          this.hasFileTransfer = installed;
+          cx2.notify();
+        }
+      } finally {
+        this.ftChecking = false;
+      }
+    });
   }
 
   refreshProviders(cx, targets) {
@@ -153,13 +181,54 @@ export default class AgentQuota extends View {
     return key ? `${key}  commands` : "commands";
   }
 
-  renderStatusBar() {
+  renderStatusBar(cx) {
     const t = theme();
     const space = spaces().find(s => s.active);
     const list = agents();
     const terminalList = terminals();
     const now = Date.now();
     const quotas = shared("agent.quotas") || {};
+    const ftStatus = shared("file-transfer.status");
+    if ((ftStatus?.updatedAt ?? null) !== this.lastFtStatusTs) {
+      this.refreshFileTransferPresence(cx);
+    }
+    const ftPillData = resolveFileTransferPill(this.hasFileTransfer, ftStatus);
+    const ftPill = ftPillData
+      ? h_flex()
+          .id("file-transfer-pill")
+          .h(20)
+          .px(7)
+          .gap(6)
+          .items_center()
+          .rounded(5)
+          .cursor_pointer()
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .hover(s => s.bg(t.hover))
+          .on_click(() => {
+            const hit = findActiveSpaceTransferTab(spaces(), panes());
+            if (hit) {
+              run("tab.select", { id: hit.tabId });
+            } else {
+              openOverlay({
+                mod: "file-transfer",
+                kind: "window",
+                key: "file-transfer",
+                width: 0.86,
+                height: 0.84
+              });
+            }
+          })
+          .child(
+            div()
+              .size(6)
+              .flex_none()
+              .rounded(3)
+              .bg(ftPillData.tone === "working" ? t.working : ftPillData.tone === "blocked" ? t.blocked : t.dim)
+          )
+          .child(div().flex_none().font_medium().child(ftPillData.text))
+      : null;
     const needs = list.filter(a => a.status === "blocked").length;
     const ctx = resolveFocusedContext(focused(), terminalList, list);
     const label = (icon, text) =>
@@ -224,7 +293,11 @@ export default class AgentQuota extends View {
         .child(div().flex_none().font_medium().child(text));
     });
 
-    const rightPills = ctxPill ? [ctxPill, ...pills] : pills;
+    const rightPills = [
+      ...(ftPill ? [ftPill] : []),
+      ...(ctxPill ? [ctxPill] : []),
+      ...pills
+    ];
 
     return h_flex()
       .size_full()
@@ -782,7 +855,7 @@ export default class AgentQuota extends View {
       .child(v_flex().max_h(360).overflow_y_scrollbar().p(12).gap(10).child(usageCard).child(breakdownCard));
   }
 
-  render() {
+  render(cx) {
     const p = props() ?? {};
     if (p.overlay && p.view === "context") {
       return this.renderContextPopup(p);
@@ -790,6 +863,6 @@ export default class AgentQuota extends View {
     if (p.overlay) {
       return this.renderPopup(p);
     }
-    return this.renderStatusBar();
+    return this.renderStatusBar(cx);
   }
 }

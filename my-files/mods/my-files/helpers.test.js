@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isMarkdownPath, boundFileText, classifyLink, probeFolderTarget } from "./helpers.js";
+import {
+  isMarkdownPath,
+  boundFileText,
+  classifyLink,
+  probeFolderTarget,
+  checkFileTransferInstalled,
+  buildTransferLaunchPayload,
+  findActiveSpaceTransferTab
+} from "./helpers.js";
 
 test("isMarkdownPath detects md, markdown, mdx case-insensitively", () => {
   assert.equal(isMarkdownPath("AGENTS.md"), true);
@@ -68,4 +76,49 @@ test("probeFolderTarget rolls back newly added folders when target folder fails 
   assert.deepEqual([...folders], ["docs"]);
   assert.equal(entries.has("docs/missing"), false);
   assert.equal(entries.has("docs/missing/dead"), false);
+});
+
+test("file-transfer presence check, launch payload, and active-space tab lookup", async () => {
+  assert.equal(
+    await checkFileTransferInstalled("C:\\Users\\demo\\.config\\herdr-app", async () => '{"place":"none"}'),
+    true
+  );
+  assert.equal(
+    await checkFileTransferInstalled("C:\\Users\\demo\\.config\\herdr-app", async () => null),
+    false
+  );
+  assert.equal(
+    await checkFileTransferInstalled("C:\\Users\\demo\\.config\\herdr-app", async () => {
+      throw new Error("missing");
+    }),
+    false
+  );
+
+  assert.deepEqual(buildTransferLaunchPayload({ cwd: "D:\\repo", on: null }, 1000), {
+    side: "left",
+    endpoint: "local",
+    path: "D:\\repo",
+    ts: 1000
+  });
+  assert.deepEqual(buildTransferLaunchPayload({ cwd: "/home/user/repo", on: "remote-a" }, 1000), {
+    side: "right",
+    endpoint: "remote-a",
+    path: "/home/user/repo",
+    ts: 1000
+  });
+  assert.equal(buildTransferLaunchPayload({ cwd: "", on: null }, 1000), null);
+
+  assert.deepEqual(
+    findActiveSpaceTransferTab(
+      [
+        { id: "s1", active: false, tabs: [{ id: "t1" }] },
+        { id: "s2", active: true, tabs: [{ id: "t2" }] }
+      ],
+      [
+        { tab: "t1", mod: "file-transfer" },
+        { tab: "t2", mod: "file-transfer" }
+      ]
+    ),
+    { spaceId: "s2", tabId: "t2" }
+  );
 });

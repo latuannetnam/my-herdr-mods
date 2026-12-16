@@ -247,3 +247,35 @@ export function resolveContextForTerminal(address, terminalList, agentList) {
 export function resolveFocusedContext(focusedInfo, terminalList, agentList) {
   return resolveContextForTerminal(focusedInfo?.shown ?? focusedInfo?.terminal, terminalList, agentList);
 }
+
+export async function checkFileTransferInstalled(appHomePath, readTextFileFn) {
+  if (!appHomePath || typeof readTextFileFn !== "function") return false;
+  const sep = appHomePath.includes("\\") ? "\\" : "/";
+  const base = appHomePath.replace(/[\\/]+$/, "");
+  const manifestPath = [base, "mods", "file-transfer", "mod.json"].join(sep);
+  try {
+    const raw = await readTextFileFn(manifestPath);
+    return typeof raw === "string" && raw.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveFileTransferPill(installed, status) {
+  if (!installed) return null;
+  if (status?.hasConflict) return { text: "⇅ !", tone: "working" };
+  if (status?.hasError) return { text: "⇅ Err", tone: "blocked" };
+  if ((status?.activeCount || 0) > 0 || (status?.queuedCount || 0) > 0) {
+    return { text: `⇅ ${Math.round(status?.overallPct || 0)}%`, tone: "working" };
+  }
+  return { text: "⇅", tone: "dim" };
+}
+
+export function findActiveSpaceTransferTab(spaceList, paneList) {
+  const activeSpace = (spaceList || []).find(s => s?.active);
+  if (!activeSpace) return null;
+  const tabIds = new Set((activeSpace.tabs || []).map(t => t?.id).filter(Boolean));
+  const hit = (paneList || []).find(p => p?.mod === "file-transfer" && tabIds.has(p.tab));
+  if (!hit) return null;
+  return { spaceId: activeSpace.id, tabId: hit.tab };
+}

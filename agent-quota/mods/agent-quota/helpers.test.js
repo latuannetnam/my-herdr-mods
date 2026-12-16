@@ -13,7 +13,10 @@ import {
   resolveAgyContextForTerminal,
   resolveFocusedAgyContext,
   resolveFocusedContext,
-  resolveContextForTerminal
+  resolveContextForTerminal,
+  checkFileTransferInstalled,
+  resolveFileTransferPill,
+  findActiveSpaceTransferTab
 } from "./helpers.js";
 import { parseAgyQuota, applyLiveAgyUpdates, agyProvider, AGY_USAGE_SCRIPT } from "./providers/agy.js";
 import { parseCodexQuota, codexProvider, CODEX_RPC_SCRIPT } from "./providers/codex.js";
@@ -864,4 +867,54 @@ test("parseAutoCompactOverride, extractContextLabel, and parseAgyContextLabel ha
   assert.equal(withoutCeiling.ceil, undefined);
   const parsedWithoutCeiling = parseAgyContextLabel(JSON.stringify(withoutCeiling));
   assert.equal(parsedWithoutCeiling.ceil, 0);
+});
+
+test("file-transfer presence check and status pill resolve safely and ignore stale shared state", async () => {
+  assert.equal(
+    await checkFileTransferInstalled("/home/demo/.config/herdr-app", async () => '{"place":"none"}'),
+    true
+  );
+  assert.equal(
+    await checkFileTransferInstalled("/home/demo/.config/herdr-app", async () => null),
+    false
+  );
+  assert.equal(
+    await checkFileTransferInstalled("/home/demo/.config/herdr-app", async () => {
+      throw new Error("ENOENT");
+    }),
+    false
+  );
+
+  // Stale shared state ignored when mod.json is absent (Review Focus #5)
+  assert.equal(
+    resolveFileTransferPill(false, { installed: true, activeCount: 1, overallPct: 52 }),
+    null
+  );
+  assert.deepEqual(resolveFileTransferPill(true, null), { text: "⇅", tone: "dim" });
+  assert.deepEqual(
+    resolveFileTransferPill(true, { activeCount: 1, overallPct: 52 }),
+    { text: "⇅ 52%", tone: "working" }
+  );
+  assert.deepEqual(
+    resolveFileTransferPill(true, { activeCount: 1, hasConflict: true, overallPct: 52 }),
+    { text: "⇅ !", tone: "working" }
+  );
+  assert.deepEqual(
+    resolveFileTransferPill(true, { activeCount: 0, hasError: true }),
+    { text: "⇅ Err", tone: "blocked" }
+  );
+
+  assert.deepEqual(
+    findActiveSpaceTransferTab(
+      [
+        { id: "s1", active: false, tabs: [{ id: "t1" }] },
+        { id: "s2", active: true, tabs: [{ id: "t2" }, { id: "t3" }] }
+      ],
+      [
+        { tab: "t1", mod: "file-transfer" },
+        { tab: "t3", mod: "file-transfer" }
+      ]
+    ),
+    { spaceId: "s2", tabId: "t3" }
+  );
 });

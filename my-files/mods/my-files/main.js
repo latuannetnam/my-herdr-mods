@@ -1,8 +1,32 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews and native Markdown rendering.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window } from "herdr";
-import { isMarkdownPath, boundFileText, classifyLink, probeFolderTarget } from "./helpers.js";
+import {
+  spaces,
+  panes,
+  focused,
+  exec,
+  readTextFile,
+  watchFolder,
+  theme,
+  settings,
+  window,
+  appHome,
+  checking,
+  shared,
+  setShared,
+  openOverlay,
+  run
+} from "herdr";
+import {
+  isMarkdownPath,
+  boundFileText,
+  classifyLink,
+  probeFolderTarget,
+  checkFileTransferInstalled,
+  buildTransferLaunchPayload,
+  findActiveSpaceTransferTab
+} from "./helpers.js";
 
 function location() {
   const space = spaces().find(s => s.active), f = focused();
@@ -44,8 +68,31 @@ export default class Files extends View {
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.isMarkdown = false; this.viewMode = "preview"; this.rawText = null;
+    this.hasFileTransfer = false;
+    this.lastFtStatusTs = null;
+    this.ftChecking = false;
+    if (typeof checking === "function" && checking()) return;
+    this.refreshFileTransferPresence(cx);
     this.refresh(cx);
     cx.timer.every(10000, cx => this.refresh(cx));
+  }
+
+  refreshFileTransferPresence(cx) {
+    if (this.ftChecking || (typeof checking === "function" && checking())) return;
+    this.ftChecking = true;
+    const ftStatus = shared("file-transfer.status");
+    this.lastFtStatusTs = ftStatus?.updatedAt ?? null;
+    cx.spawn(async cx2 => {
+      try {
+        const installed = await checkFileTransferInstalled(appHome(), readTextFile);
+        if (installed !== this.hasFileTransfer) {
+          this.hasFileTransfer = installed;
+          cx2.notify();
+        }
+      } finally {
+        this.ftChecking = false;
+      }
+    });
   }
 
   watch(root, cx) {
@@ -251,12 +298,52 @@ export default class Files extends View {
 
   render(cx) {
     if (key() !== this.context?.key) this.refresh(cx);
+    const ftStatus = shared("file-transfer.status");
+    if ((ftStatus?.updatedAt ?? null) !== this.lastFtStatusTs) {
+      this.refreshFileTransferPresence(cx);
+    }
     const t = theme();
     return v_flex().id("files").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
         .child(div().font_semibold().child("Files"))
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
+        .when(this.hasFileTransfer && Boolean(this.root), el =>
+          el.child(
+            h_flex()
+              .id("files-transfer-launch")
+              .flex_none()
+              .w(22)
+              .h(22)
+              .rounded(5)
+              .items_center()
+              .justify_center()
+              .cursor_pointer()
+              .bg(t.surface)
+              .border_1()
+              .border_color(t.border)
+              .text_size(12)
+              .text_color(t.muted)
+              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => {
+                const payload = buildTransferLaunchPayload(location());
+                if (payload) setShared("file-transfer.launch", payload);
+                const hit = findActiveSpaceTransferTab(spaces(), panes());
+                if (hit) {
+                  run("tab.select", { id: hit.tabId });
+                } else {
+                  openOverlay({
+                    mod: "file-transfer",
+                    kind: "window",
+                    key: "file-transfer",
+                    width: 0.86,
+                    height: 0.84
+                  });
+                }
+              })
+              .child("⇅")
+          )
+        )
         .when(Boolean(this.file && this.isMarkdown && !this.fileError && this.rawText !== null), el =>
           el.child(h_flex().id("files-md-mode").flex_none().gap(2).p(2).rounded(6).bg(t.surface).border_1().border_color(t.border)
             .child(div().id("files-mode-preview").px(7).py(2).rounded(4).text_size(11).cursor_pointer()

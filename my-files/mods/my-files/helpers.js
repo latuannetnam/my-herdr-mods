@@ -92,3 +92,35 @@ export async function probeFolderTarget(target, folders, entries, loadFolderFn) 
   }
   return false;
 }
+
+export async function checkFileTransferInstalled(appHomePath, readTextFileFn) {
+  if (!appHomePath || typeof readTextFileFn !== "function") return false;
+  const sep = appHomePath.includes("\\") ? "\\" : "/";
+  const base = appHomePath.replace(/[\\/]+$/, "");
+  const manifestPath = [base, "mods", "file-transfer", "mod.json"].join(sep);
+  try {
+    const raw = await readTextFileFn(manifestPath);
+    return typeof raw === "string" && raw.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function buildTransferLaunchPayload(location, nowMs = Date.now()) {
+  if (!location?.cwd) return null;
+  return {
+    side: location.on ? "right" : "left",
+    endpoint: location.on || "local",
+    path: location.cwd,
+    ts: nowMs
+  };
+}
+
+export function findActiveSpaceTransferTab(spaceList, paneList) {
+  const activeSpace = (spaceList || []).find(s => s?.active);
+  if (!activeSpace) return null;
+  const tabIds = new Set((activeSpace.tabs || []).map(t => t?.id).filter(Boolean));
+  const hit = (paneList || []).find(p => p?.mod === "file-transfer" && tabIds.has(p.tab));
+  if (!hit) return null;
+  return { spaceId: activeSpace.id, tabId: hit.tab };
+}
