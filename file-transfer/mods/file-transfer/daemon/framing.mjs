@@ -263,7 +263,7 @@ while True:
                 os.replace(part, dest)
                 reply({"ok": True, "sha256": actual_sha})
             except Exception as exc:
-                if offset == 0:
+                if "SHA-256 mismatch" in str(exc):
                     try:
                         os.unlink(part)
                     except OSError:

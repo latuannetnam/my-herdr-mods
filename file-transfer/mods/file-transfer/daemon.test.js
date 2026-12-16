@@ -19,6 +19,7 @@ import {
   HcViaTransport,
   TransportRegistry
 } from "./daemon/transports.mjs";
+import { TransferQueue } from "./daemon/queue.mjs";
 
 function sha256Hex(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -490,4 +491,332 @@ test("SshDualChannelTransport separates Control and Data channels and recycleDat
   );
   assert.equal(spawned.length, 3); // Spawned fresh Data channel
   await transport.close();
+});
+
+async function waitUntil(fn, timeoutMs = 5000, stepMs = 15) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await fn()) return;
+    await new Promise(r => setTimeout(r, stepMs));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+test("TransferQueue performs >2 MiB Local -> Local binary transfer and ignores stale .herdr-part on fresh enqueue", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-q-basic-"));
+  const queueFile = path.join(tmpDir, "queue.json");
+  const srcDir = path.join(tmpDir, "src");
+  const dstDir = path.join(tmpDir, "dst");
+  await fs.mkdir(srcDir);
+  await fs.mkdir(dstDir);
+
+  try {
+    const bigPayload = Buffer.concat([
+      Buffer.from('\x00\n{"ok":false}\n', "utf8"),
+      crypto.randomBytes(2 * 1024 * 1024 + 137)
+    ]);
+    const srcFile = path.join(srcDir, "large.bin");
+    const dstFile = path.join(dstDir, "large.bin");
+    await fs.writeFile(srcFile, bigPayload);
+    // Pre-create stale corrupt .herdr-part (Review Focus #2a)
+    await fs.writeFile(`${dstFile}.herdr-part`, Buffer.from("stale-corrupt-fragment"));
+
+    const registry = new TransportRegistry();
+    const queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    const { jobIds } = queue.enqueue(
+      [{ sourceEndpoint: "local", sourcePath: srcFile, destEndpoint: "local", destDir: dstDir, kind: "file" }],
+      "overwrite"
+    );
+    assert.equal(jobIds.length, 1);
+
+    await waitUntil(() => queue.snapshot().jobs[0]?.status === "completed");
+    const job = queue.snapshot().jobs[0];
+    assert.equal(job.totalBytes, bigPayload.length);
+    assert.equal(sha256Hex(await fs.readFile(dstFile)), sha256Hex(bigPayload));
+    await assert.rejects(() => fs.stat(`${dstFile}.herdr-part`));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TransferQueue Pause/Resume preserves .herdr-part and Cancel deletes .herdr-part", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-q-pause-"));
+  const queueFile = path.join(tmpDir, "queue.json");
+  const srcDir = path.join(tmpDir, "src");
+  const dstDir = path.join(tmpDir, "dst");
+  await fs.mkdir(srcDir);
+  await fs.mkdir(dstDir);
+
+  try {
+    const payload = crypto.randomBytes(512 * 1024);
+    const srcFile = path.join(srcDir, "stream.bin");
+    const dstFile = path.join(dstDir, "stream.bin");
+    await fs.writeFile(srcFile, payload);
+
+    const registry = new TransportRegistry();
+    let gateRelease = null;
+    let firstChunkSent = false;
+    const origOpen = registry.local.openReadStream.bind(registry.local);
+    registry.local.openReadStream = (p, offset) => {
+      if (offset === 0) {
+        const half1 = payload.subarray(0, 65536);
+        let emitted = false;
+        return new Readable({
+          read() {
+            if (!emitted) {
+              emitted = true;
+              firstChunkSent = true;
+              this.push(half1);
+              return;
+            }
+            gateRelease = () => this.destroy(new Error("paused"));
+          }
+        });
+      }
+      return origOpen(p, offset);
+    };
+
+    const queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    const { jobIds } = queue.enqueue(
+      [{ sourceEndpoint: "local", sourcePath: srcFile, destEndpoint: "local", destDir: dstDir, kind: "file" }],
+      "overwrite"
+    );
+
+    await waitUntil(() => firstChunkSent);
+    await new Promise(r => setTimeout(r, 30));
+    await queue.action("pause", jobIds[0]);
+    if (gateRelease) gateRelease();
+
+    await waitUntil(() => queue.snapshot().jobs[0]?.status === "paused");
+    const partStat = await fs.stat(`${dstFile}.herdr-part`);
+    assert.ok(partStat.size > 0 && partStat.size < payload.length);
+    await assert.rejects(() => fs.stat(dstFile));
+
+    await queue.action("resume", jobIds[0]);
+    await waitUntil(() => queue.snapshot().jobs[0]?.status === "completed");
+    assert.equal(sha256Hex(await fs.readFile(dstFile)), sha256Hex(payload));
+    await assert.rejects(() => fs.stat(`${dstFile}.herdr-part`));
+
+    // Now test Cancel cleanup
+    const cancelFile = path.join(srcDir, "cancel.bin");
+    const cancelDst = path.join(dstDir, "cancel.bin");
+    await fs.writeFile(cancelFile, payload);
+    firstChunkSent = false;
+    const { jobIds: cancelIds } = queue.enqueue(
+      [{ sourceEndpoint: "local", sourcePath: cancelFile, destEndpoint: "local", destDir: dstDir, kind: "file" }],
+      "overwrite"
+    );
+    await waitUntil(() => firstChunkSent);
+    await new Promise(r => setTimeout(r, 30));
+    await queue.action("cancel", cancelIds[0]);
+    await waitUntil(() => queue.snapshot().jobs.find(j => j.id === cancelIds[0])?.status === "cancelled");
+    await assert.rejects(() => fs.stat(`${cancelDst}.herdr-part`));
+    await assert.rejects(() => fs.stat(cancelDst));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TransferQueue recovers running job as paused from disk and caps history at 50", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-q-persist-"));
+  const queueFile = path.join(tmpDir, "queue.json");
+  const srcFile = path.join(tmpDir, "src.bin");
+  const dstDir = path.join(tmpDir, "dst");
+  await fs.mkdir(dstDir);
+  const payload = crypto.randomBytes(128 * 1024);
+  await fs.writeFile(srcFile, payload);
+
+  try {
+    const historyJobs = Array.from({ length: 55 }, (_, i) => ({
+      id: `done_${i}`,
+      direction: "local-to-local",
+      sourceEndpoint: "local",
+      destEndpoint: "local",
+      sourcePath: srcFile,
+      destDir: dstDir,
+      destPath: path.join(dstDir, `done_${i}.bin`),
+      kind: "file",
+      status: "completed",
+      conflictPolicy: "overwrite",
+      totalBytes: 10,
+      transferredBytes: 10,
+      totalFiles: 1,
+      completedFiles: 1,
+      skippedFiles: 0,
+      speedBps: 0,
+      startedAt: 1000 + i,
+      elapsedMs: 10,
+      currentFile: null,
+      conflict: null,
+      error: null
+    }));
+
+    const runningJob = {
+      id: "job_running",
+      batchId: "b_rec",
+      direction: "local-to-local",
+      sourceEndpoint: "local",
+      destEndpoint: "local",
+      sourcePath: srcFile,
+      destDir: dstDir,
+      destPath: path.join(dstDir, "src.bin"),
+      kind: "file",
+      status: "running",
+      conflictPolicy: "overwrite",
+      totalBytes: payload.length,
+      transferredBytes: 4096,
+      totalFiles: 1,
+      completedFiles: 0,
+      skippedFiles: 0,
+      speedBps: 0,
+      startedAt: 2000,
+      elapsedMs: 50,
+      currentFile: null,
+      conflict: null,
+      error: null,
+      resumeFromPart: true
+    };
+    await fs.writeFile(`${runningJob.destPath}.herdr-part`, payload.subarray(0, 4096));
+    await fs.writeFile(queueFile, JSON.stringify({ nextSeq: 100, jobs: [...historyJobs, runningJob] }));
+
+    const registry = new TransportRegistry();
+    const queue = new TransferQueue({ registry, queueFilePath: queueFile, maxHistory: 50 });
+    await queue.loadFromDisk();
+
+    const snap = queue.snapshot();
+    const completed = snap.jobs.filter(j => j.status === "completed");
+    assert.equal(completed.length, 50);
+    const recovered = snap.jobs.find(j => j.id === "job_running");
+    assert.equal(recovered.status, "paused");
+
+    await queue.action("resume", "job_running");
+    await waitUntil(() => queue.snapshot().jobs.find(j => j.id === "job_running")?.status === "completed");
+    assert.equal(sha256Hex(await fs.readFile(runningJob.destPath)), sha256Hex(payload));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TransferQueue resolves batch applyAll conflicts and merges folders without deleting untouched destination files", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-q-conflict-"));
+  const queueFile = path.join(tmpDir, "queue.json");
+  const srcDir = path.join(tmpDir, "src");
+  const dstDir = path.join(tmpDir, "dst");
+  await fs.mkdir(srcDir);
+  await fs.mkdir(dstDir);
+
+  try {
+    // 3 colliding files in one batch
+    for (const name of ["a.txt", "b.txt", "c.txt"]) {
+      await fs.writeFile(path.join(srcDir, name), `new-${name}`);
+      await fs.writeFile(path.join(dstDir, name), `old-${name}`);
+    }
+
+    const registry = new TransportRegistry();
+    const queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    const { jobIds } = queue.enqueue(
+      ["a.txt", "b.txt", "c.txt"].map(name => ({
+        sourceEndpoint: "local",
+        sourcePath: path.join(srcDir, name),
+        destEndpoint: "local",
+        destDir: dstDir,
+        kind: "file"
+      })),
+      "ask"
+    );
+
+    await waitUntil(() => queue.snapshot().jobs[0]?.status === "awaiting_conflict");
+    assert.equal(queue.snapshot().summary.hasConflict, true);
+    await queue.resolveConflict(jobIds[0], "overwrite", true);
+
+    await waitUntil(() => jobIds.every(id => queue.snapshot().jobs.find(j => j.id === id)?.status === "completed"));
+    for (const name of ["a.txt", "b.txt", "c.txt"]) {
+      assert.equal(await fs.readFile(path.join(dstDir, name), "utf8"), `new-${name}`);
+    }
+
+    // Folder merge preserving keep-me.txt and applying rename to clash.txt
+    const folderSrc = path.join(srcDir, "wiki");
+    const folderDst = path.join(dstDir, "wiki");
+    await fs.mkdir(folderSrc);
+    await fs.mkdir(folderDst);
+    await fs.writeFile(path.join(folderSrc, "clash.txt"), "incoming-clash");
+    await fs.writeFile(path.join(folderSrc, "added.txt"), "brand-new");
+    await fs.writeFile(path.join(folderDst, "clash.txt"), "existing-clash");
+    await fs.writeFile(path.join(folderDst, "keep-me.txt"), "untouched");
+
+    const { jobIds: folderIds } = queue.enqueue(
+      [{ sourceEndpoint: "local", sourcePath: folderSrc, destEndpoint: "local", destDir: dstDir, kind: "dir" }],
+      "rename"
+    );
+    await waitUntil(() => queue.snapshot().jobs.find(j => j.id === folderIds[0])?.status === "completed");
+    assert.equal(await fs.readFile(path.join(folderDst, "keep-me.txt"), "utf8"), "untouched");
+    assert.equal(await fs.readFile(path.join(folderDst, "clash.txt"), "utf8"), "existing-clash");
+    assert.equal(await fs.readFile(path.join(folderDst, "clash (1).txt"), "utf8"), "incoming-clash");
+    assert.equal(await fs.readFile(path.join(folderDst, "added.txt"), "utf8"), "brand-new");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TransferQueue relays Remote A -> Remote B strictly through RAM with zero local temp files", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-q-relay-"));
+  const queueFile = path.join(tmpDir, "queue.json");
+  const payload = makeTrickPayload();
+  const storeA = new Map([["/a/model.bin", payload]]);
+  const storeB = new Map();
+
+  const makeMockRemote = (name, store) => ({
+    stat: async p => {
+      const buf = store.get(p);
+      return buf ? { exists: true, dir: false, size: buf.length, mtime: 1000, mode: 0o644 } : { exists: false };
+    },
+    list: async (dirPath) => {
+      const prefix = dirPath.endsWith("/") ? dirPath : `${dirPath}/`;
+      const entries = [];
+      for (const [k, v] of store.entries()) {
+        if (k.startsWith(prefix)) {
+          entries.push({ name: k.slice(prefix.length), dir: false, size: v.length, mtime: 1000, link: false, targetDir: false });
+        }
+      }
+      return { endpoint: name, path: dirPath, parent: "/", entries, truncated: false };
+    },
+    mkdir: async () => ({ ok: true }),
+    remove: async () => ({ ok: true }),
+    streamGet: async (req, writableFactory) => {
+      const buf = store.get(req.path);
+      const w = await writableFactory({ ok: true, size: buf.length, mtime: 1000, mode: 0o644 });
+      await new Promise((res, rej) => {
+        w.on("finish", res).on("error", rej);
+        w.end(buf);
+      });
+      return { size: buf.length, mtime: 1000, mode: 0o644, sha256: sha256Hex(buf) };
+    },
+    streamPut: async (req, readable) => {
+      const chunks = [];
+      for await (const c of readable) chunks.push(Buffer.from(c));
+      const full = Buffer.concat(chunks);
+      store.set(req.path, full);
+      return { ok: true, sha256: sha256Hex(full) };
+    },
+    recycleDataChannel: async () => {}
+  });
+
+  try {
+    const registry = new TransportRegistry();
+    registry.remotes.set("remote-a", makeMockRemote("remote-a", storeA));
+    registry.remotes.set("remote-b", makeMockRemote("remote-b", storeB));
+
+    const queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    const { jobIds } = queue.enqueue(
+      [{ sourceEndpoint: "remote-a", sourcePath: "/a/model.bin", destEndpoint: "remote-b", destDir: "/b", kind: "file" }],
+      "overwrite"
+    );
+    await waitUntil(() => queue.snapshot().jobs[0]?.status === "completed");
+    assert.equal(sha256Hex(storeB.get("/b/model.bin")), sha256Hex(payload));
+    const filesInTmp = await fs.readdir(tmpDir);
+    assert.equal(filesInTmp.some(f => f.endsWith(".herdr-part")), false);
+    assert.equal(queue.snapshot().jobs[0].direction, "remote-to-remote");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

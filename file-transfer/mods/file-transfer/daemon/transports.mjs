@@ -246,7 +246,7 @@ export class LocalTransport {
         sha256: offset === 0 ? xform.digestHex() : null
       };
     } catch (err) {
-      if (offset === 0 || String(err?.message || "").includes("SHA-256 mismatch")) {
+      if (String(err?.message || "").includes("SHA-256 mismatch")) {
         await fsp.unlink(partPath).catch(() => {});
       }
       throw err;
