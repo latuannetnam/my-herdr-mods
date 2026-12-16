@@ -76,7 +76,9 @@ On each host that runs Codex inside Herdr, merge these entries into the existing
 }
 ```
 
-Restart Codex in Herdr and review and approve the added commands in `/hooks` if prompted. On versions supporting `PostModelRequest`, add the same command under that event for updates during long turns when the latest usage is already written to disk. Codex should start in the Herdr terminal's environment so the hook can see `HC_TERMINAL_ID` and find `hc`. A shared server launched from another environment may require starting Codex in that terminal with `--no-daemon`.
+Restart Codex in Herdr and review and approve the added commands in `/hooks` if prompted. On versions supporting `PostModelRequest`, add the same command under that event for updates during long turns when the latest usage is already written to disk. The hook uses the launching terminal's `HC_TERMINAL_ID` and needs `hc` on that host's PATH.
+
+Herdr's built-in Codex launcher passes `--no-daemon`. In a generic terminal tab, run `codex --no-daemon`, or `codex --no-daemon resume <session-id>` to keep an existing chat. A shared Codex daemon can reuse the terminal identity of the pane that started it, which sends context updates to the wrong pane. A new chat shows the pill after its first usage reading.
 
 ### Antigravity Session Context Helper Setup (Windows & Linux)
 
