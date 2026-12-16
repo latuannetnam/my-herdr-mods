@@ -39,3 +39,7 @@ data/
 
 # Local machine-specific sensitive keyword deny-list (never commit)
 .sensitive-patterns.local
+
+# Superpowers worktrees and SDD scratch workspaces
+.worktrees/
+.superpowers/
