@@ -227,6 +227,12 @@ export class LocalTransport {
       if (typeof size === "number" && xform.totalBytes() !== size) {
         throw new Error(`Incomplete local write (${xform.totalBytes()} of ${size} bytes)`);
       }
+      if (offset > 0 && typeof size === "number") {
+        const pst = await fsp.stat(partPath);
+        if (pst.size !== offset + size) {
+          throw new Error(`Resumed part size mismatch (${pst.size} != ${offset + size})`);
+        }
+      }
       if (offset === 0 && expectedSha256) {
         const actual = xform.digestHex();
         if (actual !== expectedSha256) {
@@ -597,8 +603,11 @@ export class HcViaTransport {
 
     const expectedSha = verifySha ? req.overrideExpectedSha256 || hash.digest("hex") : "";
     const pyFinalize =
-      "import sys, os, hashlib; part, dest, exp, mtime_s, mode_s, sz_s = sys.argv[1:7]; " +
+      "import sys, os, hashlib; part, dest, exp, mtime_s, mode_s, sz_s, off_s = sys.argv[1:8]; " +
       "st=os.stat(part); " +
+      "exp_total = int(off_s) + int(sz_s)\n" +
+      "if st.st_size != exp_total:\n" +
+      "  sys.stderr.write(f'Resumed part size mismatch ({st.st_size} != {exp_total})'); sys.exit(2)\n" +
       "h='';\n" +
       "if exp:\n" +
       "  hh=hashlib.sha256()\n" +
@@ -634,7 +643,8 @@ export class HcViaTransport {
           expectedSha,
           String(req.mtime || 0),
           String(req.mode || 0),
-          String(size)
+          String(size),
+          String(offset)
         ],
         { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
       );

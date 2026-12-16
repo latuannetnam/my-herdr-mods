@@ -44,7 +44,8 @@ import {
   formatElapsed,
   formatShortDate,
   resolveTransferActionLabel,
-  findExistingTransferTab
+  findExistingTransferTab,
+  shouldRedirectOverlayToExistingTab
 } from "./helpers.js";
 import { createDaemonClient } from "./daemon-client.js";
 
@@ -104,6 +105,8 @@ export default class FileTransfer extends View {
     this.lastLaunchTs = 0;
     this.pollingPaused = false;
     this.pollTimerActive = false;
+    this.reconnecting = false;
+    this.pendingLaunchScheduled = false;
     this.daemonError = null;
     this.client = null;
     this.dismissed = false;
@@ -158,8 +161,8 @@ export default class FileTransfer extends View {
       });
     }
 
-    this.inputs.leftPath.on("submit", (_e, cx2) => this.submitPathEdit("left", cx2));
-    this.inputs.rightPath.on("submit", (_e, cx2) => this.submitPathEdit("right", cx2));
+    this.inputs.leftPath.on("submit", (_e, cx2) => cx2.spawn(async acx => this.submitPathEdit("left", acx)));
+    this.inputs.rightPath.on("submit", (_e, cx2) => cx2.spawn(async acx => this.submitPathEdit("right", acx)));
     this.inputs.leftFilter.on("change", (_e, cx2) => {
       this.panes.left.filterQuery = this.inputs.leftFilter.value();
       cx2.notify();
@@ -168,20 +171,18 @@ export default class FileTransfer extends View {
       this.panes.right.filterQuery = this.inputs.rightFilter.value();
       cx2.notify();
     });
-    this.inputs.prompt.on("submit", (_e, cx2) => this.submitInlinePrompt(cx2));
+    this.inputs.prompt.on("submit", (_e, cx2) => cx2.spawn(async acx => this.submitInlinePrompt(acx)));
 
     if (typeof checking === "function" && checking()) {
       return;
     }
 
-    if (Boolean(p.overlay) && p.mode !== "mini") {
-      const existing = findExistingTransferTab(spaces(), panes());
-      if (existing) {
-        this.dismissed = true;
-        run("tab.select", { id: existing.tabId });
-        closeOverlay(p.overlay);
-        return;
-      }
+    const existing = shouldRedirectOverlayToExistingTab(p, spaces(), panes());
+    if (existing) {
+      this.dismissed = true;
+      run("tab.select", { id: existing.tabId });
+      closeOverlay(p.overlay);
+      return;
     }
 
     if (this.mode !== "mini") {
@@ -267,7 +268,9 @@ export default class FileTransfer extends View {
       }
       const info = JSON.parse(res.stdout.trim());
       this.client = createDaemonClient({ port: info.port, token: info.token });
-      this.daemonError = null;
+      this.reconnecting = false;
+    this.pendingLaunchScheduled = false;
+    this.daemonError = null;
       await this.loadMachines(false);
 
       const saved = loadSavedPanes();
@@ -285,7 +288,7 @@ export default class FileTransfer extends View {
         await Promise.all([this.refreshPane("left", cx), this.refreshPane("right", cx)]);
       }
       await this.pollOnce(cx);
-      this.consumePendingLaunch(cx);
+      await this.consumePendingLaunch(cx);
       this.schedulePoll(cx);
     } catch (err) {
       this.daemonError = String(err?.message || err);
@@ -303,7 +306,7 @@ export default class FileTransfer extends View {
     }
   }
 
-  consumePendingLaunch(cx) {
+  async consumePendingLaunch(cx) {
     const launch = shared("file-transfer.launch");
     if (!launch || typeof launch !== "object" || !launch.ts || launch.ts <= this.lastLaunchTs) return;
     this.lastLaunchTs = launch.ts;
@@ -316,7 +319,9 @@ export default class FileTransfer extends View {
     this.activeSide = side;
     this.persistPaneState();
     if (this.client && this.mode !== "mini") {
-      this.refreshPane(side, cx);
+      await this.refreshPane(side, cx);
+    } else {
+      cx.notify();
     }
   }
 
@@ -432,7 +437,7 @@ export default class FileTransfer extends View {
           if (ev.type === "completed") {
             for (const side of ["left", "right"]) {
               if (this.panes[side].endpoint === ev.destEndpoint && this.panes[side].path === ev.destDir) {
-                this.refreshPane(side, cx);
+                await this.refreshPane(side, cx);
               }
             }
             if (window()?.visible === false || this.mode === "mini") {
@@ -462,8 +467,15 @@ export default class FileTransfer extends View {
         return;
       }
       cx.notify();
-    } catch {
-      // ignore transient poll error
+    } catch (err) {
+      if (!err?.status && !this.reconnecting && !this.dismissed) {
+        this.reconnecting = true;
+        try {
+          await this.bootstrapDaemon(cx);
+        } finally {
+          this.reconnecting = false;
+        }
+      }
     }
   }
 
@@ -652,20 +664,20 @@ export default class FileTransfer extends View {
 
   switchToWindow() {
     this.persistPaneState();
+    const activeTab = findExistingTransferTab(spaces(), panes());
+    if (activeTab?.tabId) {
+      run("tab.close", { id: activeTab.tabId, confirmed: true });
+    } else {
+      run("tab.close", { confirmed: true });
+    }
     openOverlay({
       mod: "file-transfer",
       kind: "window",
       key: "file-transfer",
       width: 0.86,
       height: 0.84,
-      props: { mode: "window" }
+      props: { mode: "window", fromTab: true }
     });
-    const own = panes().find(p => p.mod === "file-transfer");
-    if (own?.tab) {
-      run("tab.close", { id: own.tab, confirmed: true });
-    } else {
-      run("tab.close", { confirmed: true });
-    }
   }
 
   handleKeyDown(e, cx) {
@@ -728,7 +740,7 @@ export default class FileTransfer extends View {
       cx.notify();
       cx.stop_propagation();
     } else if (key === "f5") {
-      this.enqueueSelected(this.activeSide, cx);
+      cx.spawn(async cx2 => this.enqueueSelected(this.activeSide, cx2));
       cx.stop_propagation();
     } else if (key === "f2") {
       if (activePane.selected.size === 1) {
@@ -745,7 +757,7 @@ export default class FileTransfer extends View {
       if (activePane.parent) {
         activePane.path = activePane.parent;
         activePane.selected = new Set();
-        this.refreshPane(this.activeSide, cx);
+        cx.spawn(async cx2 => this.refreshPane(this.activeSide, cx2));
       }
       cx.stop_propagation();
     } else if (ks === "ctrl-a" || ks === "cmd-a") {
@@ -764,7 +776,7 @@ export default class FileTransfer extends View {
       cx.notify();
       cx.stop_propagation();
     } else if (ks === "ctrl-r" || ks === "cmd-r") {
-      this.refreshPane(this.activeSide, cx);
+      cx.spawn(async cx2 => this.refreshPane(this.activeSide, cx2));
       cx.stop_propagation();
     }
   }
@@ -852,7 +864,7 @@ export default class FileTransfer extends View {
           this.panes[targetSide].endpoint = m.name;
           this.panes[targetSide].path = "";
           this.panes[targetSide].selected = new Set();
-          this.refreshPane(targetSide, cx);
+          cx.spawn(async cx2 => this.refreshPane(targetSide, cx2));
         })
         .child(div().size(6).flex_none().rounded(3).bg(m.state === "connected" ? t.done : t.dim))
         .child(div().text_size(11).text_color(t.foreground).child(m.name))
@@ -1049,7 +1061,12 @@ export default class FileTransfer extends View {
       .on_click((_e, cx) => {
         this.activeSide = side;
         this.openPopup = this.openPopup === popupKey ? null : popupKey;
-        if (this.openPopup === popupKey) this.loadMachines(true).then(() => cx.notify());
+        if (this.openPopup === popupKey) {
+          cx.spawn(async cx2 => {
+            await this.loadMachines(true);
+            cx2.notify();
+          });
+        }
         cx.notify();
       })
       .child(
@@ -1096,7 +1113,7 @@ export default class FileTransfer extends View {
                   pane.path = "";
                   pane.selected = new Set();
                   this.openPopup = null;
-                  this.refreshPane(side, cx);
+                  cx.spawn(async cx2 => this.refreshPane(side, cx2));
                 })
                 .child(div().size(6).rounded(3).bg(t.accent))
                 .child("Local")
@@ -1119,7 +1136,7 @@ export default class FileTransfer extends View {
                     pane.path = "";
                     pane.selected = new Set();
                     this.openPopup = null;
-                    this.refreshPane(side, cx);
+                    cx.spawn(async cx2 => this.refreshPane(side, cx2));
                   })
                   .child(div().size(6).rounded(3).bg(m.state === "connected" ? t.done : t.dim))
                   .child(div().flex_1().truncate().child(m.name))
@@ -1171,7 +1188,7 @@ export default class FileTransfer extends View {
           .text_size(11)
           .text_color(t.muted)
           .hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => this.jumpToActiveSpace(side, cx))
+          .on_click((_e, cx) => cx.spawn(async cx2 => this.jumpToActiveSpace(side, cx2)))
           .child(svg("mods/file-transfer/target.svg").size(12).text_color(t.accent))
           .child("Space")
       );
@@ -1232,7 +1249,7 @@ export default class FileTransfer extends View {
                           pane.path = drv;
                           pane.selected = new Set();
                           this.openPopup = null;
-                          this.refreshPane(side, cx);
+                          cx.spawn(async cx2 => this.refreshPane(side, cx2));
                         })
                         .child(drv)
                     )
@@ -1275,7 +1292,7 @@ export default class FileTransfer extends View {
           if (pane.parent) {
             pane.path = pane.parent;
             pane.selected = new Set();
-            this.refreshPane(side, cx);
+            cx.spawn(async cx2 => this.refreshPane(side, cx2));
           }
         })
       )
@@ -1283,12 +1300,12 @@ export default class FileTransfer extends View {
         iconBtn(`ft-home-${side}`, "mods/file-transfer/home.svg", false, (_e, cx) => {
           pane.path = "";
           pane.selected = new Set();
-          this.refreshPane(side, cx);
+          cx.spawn(async cx2 => this.refreshPane(side, cx2));
         })
       )
       .child(
         iconBtn(`ft-refresh-${side}`, "mods/file-transfer/refresh.svg", false, (_e, cx) => {
-          this.refreshPane(side, cx);
+          cx.spawn(async cx2 => this.refreshPane(side, cx2));
         })
       )
       .child(
@@ -1401,7 +1418,7 @@ export default class FileTransfer extends View {
           .font_semibold()
           .bg(selCount > 0 ? t.solid : t.surface)
           .text_color(selCount > 0 ? t.solid_foreground : t.dim)
-          .when(selCount > 0, el => el.on_click((_e, cx) => this.enqueueSelected(side, cx)))
+          .when(selCount > 0, el => el.on_click((_e, cx) => cx.spawn(async cx2 => this.enqueueSelected(side, cx2))))
           .child(ctaLabel)
       )
       .child(smallActionBtn(`ft-mkdir-${side}`, "+ Folder", Boolean(pane.path), (_e, cx) => {
@@ -1470,7 +1487,7 @@ export default class FileTransfer extends View {
                 .text_size(11)
                 .bg(t.solid)
                 .text_color(t.solid_foreground)
-                .on_click((_e, cx) => this.submitInlinePrompt(cx))
+                .on_click((_e, cx) => cx.spawn(async cx2 => this.submitInlinePrompt(cx2)))
                 .child("OK")
             )
             .child(
@@ -1535,7 +1552,7 @@ export default class FileTransfer extends View {
             .font_semibold()
             .bg(t.blocked)
             .text_color(t.solid_foreground)
-            .on_click((_e, cx) => this.confirmDelete(cx))
+            .on_click((_e, cx) => cx.spawn(async cx2 => this.confirmDelete(cx2)))
             .child("Delete permanently")
         )
         .child(
@@ -1628,7 +1645,7 @@ export default class FileTransfer extends View {
             if (e.click_count >= 2 && pane.parent) {
               pane.path = pane.parent;
               pane.selected = new Set();
-              this.refreshPane(side, cx);
+              cx.spawn(async cx2 => this.refreshPane(side, cx2));
             } else {
               cx.notify();
             }
@@ -1658,7 +1675,7 @@ export default class FileTransfer extends View {
               pane.path = joinEndpointPath(pane.path, entry.name, pane.endpoint);
               pane.selected = new Set();
               pane.anchorIndex = null;
-              this.refreshPane(side, cx);
+              cx.spawn(async cx2 => this.refreshPane(side, cx2));
               return;
             }
             if (e.click_count >= 2) {
@@ -1759,7 +1776,7 @@ export default class FileTransfer extends View {
           .flex_1()
           .min_h(0)
           .overflow_y_scrollbar()
-          .on_drop((event, cx) => this.handleDrop(side, event.paths, cx))
+          .on_drop((event, cx) => cx.spawn(async cx2 => this.handleDrop(side, event.paths, cx2)))
           .children(rows)
           .when(Boolean(pane.error) || (rows.length === 0 && !pane.loading), el =>
             el.child(
@@ -1835,34 +1852,42 @@ export default class FileTransfer extends View {
       .child(div().flex_1())
       .when(hasActive, el =>
         el.child(
-          qBtn("ft-q-pause-all", "⏸ Pause All", async (_e, cx) => {
-            await this.client?.queueAction({ action: "pause-all" });
-            await this.pollOnce(cx);
+          qBtn("ft-q-pause-all", "⏸ Pause All", (_e, cx) => {
+            cx.spawn(async cx2 => {
+              await this.client?.queueAction({ action: "pause-all" });
+              await this.pollOnce(cx2);
+            });
           })
         )
       )
       .when(hasPaused, el =>
         el.child(
-          qBtn("ft-q-resume-all", "▶ Resume All", async (_e, cx) => {
-            await this.client?.queueAction({ action: "resume-all" });
-            await this.pollOnce(cx);
-            this.schedulePoll(cx);
+          qBtn("ft-q-resume-all", "▶ Resume All", (_e, cx) => {
+            cx.spawn(async cx2 => {
+              await this.client?.queueAction({ action: "resume-all" });
+              await this.pollOnce(cx2);
+              this.schedulePoll(cx2);
+            });
           })
         )
       )
       .when(hasActive, el =>
         el.child(
-          qBtn("ft-q-cancel-all", "✕ Cancel", async (_e, cx) => {
-            await this.client?.queueAction({ action: "cancel-active" });
-            await this.pollOnce(cx);
+          qBtn("ft-q-cancel-all", "✕ Cancel", (_e, cx) => {
+            cx.spawn(async cx2 => {
+              await this.client?.queueAction({ action: "cancel-active" });
+              await this.pollOnce(cx2);
+            });
           })
         )
       )
       .when(hasDone, el =>
         el.child(
-          qBtn("ft-q-clear-done", "Clear Done", async (_e, cx) => {
-            await this.client?.queueAction({ action: "clear-done" });
-            await this.pollOnce(cx);
+          qBtn("ft-q-clear-done", "Clear Done", (_e, cx) => {
+            cx.spawn(async cx2 => {
+              await this.client?.queueAction({ action: "clear-done" });
+              await this.pollOnce(cx2);
+            });
           })
         )
       );
@@ -1874,9 +1899,12 @@ export default class FileTransfer extends View {
 
     const resolveConflict = (resolution, cx) => {
       if (!conflictJob || !this.client) return;
-      this.client
-        .resolveConflict({ jobId: conflictJob.id, resolution, applyAll: this.conflictApplyAll })
-        .then(() => this.pollOnce(cx));
+      const applyAll = this.conflictApplyAll;
+      this.conflictApplyAll = false;
+      cx.spawn(async cx2 => {
+        await this.client.resolveConflict({ jobId: conflictJob.id, resolution, applyAll });
+        await this.pollOnce(cx2);
+      });
     };
 
     const conflictBanner = conflictJob
@@ -2042,10 +2070,12 @@ export default class FileTransfer extends View {
           .text_size(10.5)
           .text_color(t.muted)
           .hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click(async (_e, cx) => {
-            await this.client?.queueAction({ action: act, jobId: job.id });
-            await this.pollOnce(cx);
-            this.schedulePoll(cx);
+          .on_click((_e, cx) => {
+            cx.spawn(async cx2 => {
+              await this.client?.queueAction({ action: act, jobId: job.id });
+              await this.pollOnce(cx2);
+              this.schedulePoll(cx2);
+            });
           })
           .child(lbl);
 
@@ -2223,9 +2253,19 @@ export default class FileTransfer extends View {
 
   render(cx) {
     if (!(typeof checking === "function" && checking())) {
-      this.consumePendingLaunch(cx);
+      const launch = shared("file-transfer.launch");
+      if (launch && typeof launch === "object" && launch.ts && launch.ts > this.lastLaunchTs && !this.pendingLaunchScheduled) {
+        this.pendingLaunchScheduled = true;
+        cx.spawn(async cx2 => {
+          this.pendingLaunchScheduled = false;
+          await this.consumePendingLaunch(cx2);
+        });
+      }
       if (this.pollingPaused && window()?.visible !== false && this.client) {
-        this.schedulePoll(cx);
+        this.pollingPaused = false;
+        cx.spawn(async cx2 => {
+          this.schedulePoll(cx2);
+        });
       }
     }
     const t = theme();

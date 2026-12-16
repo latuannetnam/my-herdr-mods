@@ -283,3 +283,10 @@ export function findExistingTransferTab(spaceList, paneList) {
   if (!hit) return null;
   return { spaceId: activeSpace.id, tabId: hit.tab };
 }
+
+export function shouldRedirectOverlayToExistingTab(propsObj, spaceList, paneList) {
+  if (!propsObj?.overlay || propsObj?.mode === "mini" || propsObj?.fromTab) {
+    return null;
+  }
+  return findExistingTransferTab(spaceList, paneList);
+}

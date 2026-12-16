@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import {
   isWindowsPath,
   joinEndpointPath,
@@ -18,7 +19,8 @@ import {
   formatElapsed,
   formatShortDate,
   resolveTransferActionLabel,
-  findExistingTransferTab
+  findExistingTransferTab,
+  shouldRedirectOverlayToExistingTab
 } from "./helpers.js";
 import { createDaemonClient } from "./daemon-client.js";
 
@@ -156,4 +158,35 @@ test("createDaemonClient attaches bearer token and surfaces non-2xx errors", asy
     fetchImpl: async () => ({ ok: false, status: 409, json: async () => ({ error: "Busy" }) })
   });
   await assert.rejects(() => errClient.health(), /Busy/);
+});
+
+test("shouldRedirectOverlayToExistingTab skips redirect when fromTab or mini mode is active", () => {
+  const spaces = [{ id: "s1", active: true, tabs: [{ id: "t1" }] }];
+  const panes = [{ tab: "t1", mod: "file-transfer" }];
+  assert.deepEqual(
+    shouldRedirectOverlayToExistingTab({ overlay: "ov1", mode: "window" }, spaces, panes),
+    { spaceId: "s1", tabId: "t1" }
+  );
+  assert.equal(
+    shouldRedirectOverlayToExistingTab({ overlay: "ov1", mode: "window", fromTab: true }, spaces, panes),
+    null
+  );
+  assert.equal(
+    shouldRedirectOverlayToExistingTab({ overlay: "ov1", mode: "mini" }, spaces, panes),
+    null
+  );
+});
+
+test("main.js never reuses synchronous Context across await or calls cx.notify/setShared synchronously in render", () => {
+  const src = fs.readFileSync(new URL("./main.js", import.meta.url), "utf8");
+  const renderIdx = src.indexOf("render(cx) {");
+  assert.ok(renderIdx > 0);
+  const renderBody = src.slice(renderIdx);
+  assert.equal(/\bthis\.consumePendingLaunch\(cx\)/.test(renderBody), false, "render() must spawn async launch consumption");
+  assert.equal(/\bcx\.notify\(\)/.test(renderBody), false, "render() must never call cx.notify() synchronously");
+
+  // Ensure interactive event handlers wrap async methods in cx.spawn(...)
+  const directAsyncHandlerCall = /\.\s*(on_click|on_mouse_down|on_drop|on_key_down)\([^)]*=>\s*(?:\{[^}]*?)?\bthis\.(refreshPane|jumpToActiveSpace|enqueueSelected|handleDrop|submitInlinePrompt|confirmDelete|submitPathEdit|pollOnce)\s*\(\s*([^,)]+,\s*)?cx\b/g;
+  const badMatches = [...src.matchAll(directAsyncHandlerCall)].map(m => m[0]);
+  assert.deepEqual(badMatches, []);
 });

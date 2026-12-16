@@ -6,9 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { PassThrough, Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import {
   CHUNK_SIZE,
   REMOTE_AGENT_PY,
+  POSIX_SH_FALLBACK,
   buildRemoteBootstrapCommand,
   createHashCounterTransform,
   FramedChannel
@@ -944,7 +946,7 @@ test("Daemon idle watchdog removes lockfile only when pid and token still match"
 test("CLI --ensure starts detached daemon once and reuses same pid and port on second invocation", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-ensure-"));
   const lockfilePath = path.join(tmpDir, "daemon.json");
-  const daemonScript = path.resolve("file-transfer/mods/file-transfer/transfer-daemon.mjs");
+  const daemonScript = fileURLToPath(new URL("./transfer-daemon.mjs", import.meta.url));
 
   const runEnsure = () =>
     new Promise((resolve, reject) => {
@@ -989,6 +991,311 @@ test("CLI --ensure starts detached daemon once and reuses same pid and port on s
         // already shut down
       }
     }
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("FramedChannel aborts channel on mid-frame stream failure so SSH Data channel is recycled (Review #3)", async () => {
+  const clientToServer = new PassThrough();
+  const serverToClient = new PassThrough();
+  const channel = new FramedChannel(clientToServer, serverToClient);
+
+  const failingReadable = new Readable({
+    read() {
+      this.push(Buffer.from("partial"));
+      this.push(null);
+    }
+  });
+
+  await assert.rejects(
+    () =>
+      channel.streamPut(
+        { path: "/remote/a.bin", partPath: "/remote/a.bin.herdr-part", offset: 0, size: 1000, mtime: 1000, mode: 0o644 },
+        failingReadable,
+        { computeSha256: true }
+      ),
+    /Unexpected EOF/
+  );
+  assert.ok(channel.abortedErr, "FramedChannel must enter aborted state on mid-frame PUT failure");
+});
+
+test("TransferQueue action('retry') preserves .herdr-part resume offset on failed jobs (Review #4)", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-retry-"));
+  const queueFile = path.join(tmpDir, "queue.json");
+  const srcDir = path.join(tmpDir, "src");
+  const dstDir = path.join(tmpDir, "dst");
+  await fs.mkdir(srcDir);
+  await fs.mkdir(dstDir);
+  let queue = null;
+
+  try {
+    const payload = crypto.randomBytes(64 * 1024);
+    const srcFile = path.join(srcDir, "retry.bin");
+    const dstFile = path.join(dstDir, "retry.bin");
+    await fs.writeFile(srcFile, payload);
+    await fs.writeFile(`${dstFile}.herdr-part`, payload.subarray(0, 16384));
+
+    const offsetsSeen = [];
+    const registry = new TransportRegistry();
+    const origOpen = registry.local.openReadStream.bind(registry.local);
+    registry.local.openReadStream = (p, offset) => {
+      offsetsSeen.push(offset);
+      if (offsetsSeen.length === 1) {
+        return new Readable({
+          read() {
+            this.destroy(new Error("transient drop"));
+          }
+        });
+      }
+      return origOpen(p, offset);
+    };
+
+    queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    const { jobIds } = queue.enqueue(
+      [{ sourceEndpoint: "local", sourcePath: srcFile, destEndpoint: "local", destDir: dstDir, kind: "file" }],
+      "overwrite"
+    );
+    await waitUntil(() => queue.snapshot().jobs[0]?.status === "failed");
+    // Re-seed partial bytes after initial drop to verify retry resumes from .herdr-part
+    await fs.writeFile(`${dstFile}.herdr-part`, payload.subarray(0, 16384));
+
+    await queue.action("retry", jobIds[0]);
+    await waitUntil(() => queue.snapshot().jobs[0]?.status === "completed");
+    assert.equal(offsetsSeen[1], 16384);
+    assert.equal(sha256Hex(await fs.readFile(dstFile)), sha256Hex(payload));
+  } finally {
+    await queue?.flushToDisk().catch(() => {});
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("POSIX_SH_FALLBACK executes HOME, MKDIR, PUT, GET, LIST, WALK, STAT, DELETE cleanly under sh (Review #5)", async t => {
+  const shCheck = spawnSync("sh", ["-c", "echo ok"], { encoding: "utf8" });
+  if (shCheck.status !== 0) {
+    t.skip("POSIX sh not available");
+    return;
+  }
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-sh-"));
+  const child = spawn("sh", ["-c", POSIX_SH_FALLBACK], { stdio: ["pipe", "pipe", "pipe"] });
+  try {
+    const channel = new FramedChannel(child.stdin, child.stdout);
+    const homeRes = await channel.requestJson({ op: "HOME" });
+    assert.ok(homeRes.path);
+
+    const sub = path.join(tmpDir, "folder");
+    await channel.requestJson({ op: "MKDIR", path: sub });
+
+    const payload = makeTrickPayload();
+    const targetFile = path.join(sub, "sh-test.bin");
+    const putRes = await channel.streamPut(
+      { path: targetFile, partPath: `${targetFile}.herdr-part`, offset: 0, size: payload.length, mtime: 1700000000000, mode: 0o644 },
+      chunkedReadable(payload, 3, 19),
+      { computeSha256: true }
+    );
+    assert.equal(putRes.ok, true);
+
+    const got = [];
+    const getRes = await channel.streamGet(
+      { path: targetFile, offset: 0 },
+      () =>
+        new Writable({
+          write(c, _e, cb) {
+            got.push(Buffer.from(c));
+            cb();
+          }
+        })
+    );
+    assert.deepEqual(Buffer.concat(got), payload);
+    assert.equal(getRes.sha256, sha256Hex(payload));
+
+    await fs.writeFile(path.join(sub, ".hidden"), "secret");
+    const listNoHidden = await channel.requestJson({ op: "LIST", path: sub, hidden: false });
+    assert.equal(listNoHidden.entries.some(e => e.name === ".hidden"), false);
+    assert.equal(listNoHidden.entries.some(e => e.name === "sh-test.bin"), true);
+
+    const walkRes = await channel.requestJson({ op: "WALK", path: sub });
+    assert.equal(walkRes.files.some(f => f.rel === "sh-test.bin"), true);
+
+    const delRes = await channel.requestJson({ op: "DELETE", paths: [targetFile] });
+    assert.equal(delRes.deleted, 1);
+    const statAfter = await channel.requestJson({ op: "STAT", path: targetFile });
+    assert.equal(statAfter.exists, false);
+  } finally {
+    child.kill();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("FramedChannel streamGet verifies trailing SHA-256 BEFORE ending writable so Remote->Remote relay does not commit corrupt data (Review #6)", async () => {
+  const payload = Buffer.from("corrupt-source-bytes");
+  const clientToServer = new PassThrough();
+  const serverToClient = new PassThrough();
+  const channel = new FramedChannel(clientToServer, serverToClient);
+
+  let writableEndedBeforeCheck = false;
+  const outPass = new PassThrough();
+  outPass.on("error", () => {});
+  outPass.on("finish", () => {
+    writableEndedBeforeCheck = true;
+  });
+
+  clientToServer.once("data", () => {
+    serverToClient.write(JSON.stringify({ ok: true, size: payload.length, mtime: 1000, mode: 0o644 }) + "\n");
+    serverToClient.write(payload);
+    serverToClient.write(JSON.stringify({ ok: true, sha256: "0".repeat(64) }) + "\n");
+  });
+
+  await assert.rejects(
+    () => channel.streamGet({ path: "/remote/a.bin", offset: 0 }, () => outPass),
+    /SHA-256 mismatch/
+  );
+  assert.equal(writableEndedBeforeCheck, false, "writable must be destroyed, not ended cleanly, when GET SHA-256 fails");
+});
+
+test("LocalTransport writeStreamAtomic verifies total part file size on resumed offset > 0 (Review #8)", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-resume-size-"));
+  const transport = new LocalTransport();
+  try {
+    const dest = path.join(tmpDir, "out.bin");
+    const part = `${dest}.herdr-part`;
+    await fs.writeFile(part, Buffer.alloc(20)); // Truncated partial instead of 100 bytes
+    await assert.rejects(
+      () =>
+        transport.writeStreamAtomic({
+          path: dest,
+          partPath: part,
+          offset: 100,
+          size: 50,
+          mtime: 1000,
+          mode: 0o644,
+          readable: Readable.from([Buffer.alloc(50)])
+        }),
+      /part size mismatch/i
+    );
+    await assert.rejects(() => fs.stat(dest));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TransferQueue deletes child .herdr-part when cancelling a paused folder job and persists batch applyAll across reload (Reviews #9 & #10)", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-pause-cancel-"));
+  const queueFile = path.join(tmpDir, "queue.json");
+  const srcDir = path.join(tmpDir, "src");
+  const dstDir = path.join(tmpDir, "dst");
+  const folderSrc = path.join(srcDir, "dir");
+  await fs.mkdir(folderSrc, { recursive: true });
+  await fs.mkdir(dstDir, { recursive: true });
+  let queue = null;
+  let queue2 = null;
+
+  try {
+    const big = crypto.randomBytes(128 * 1024);
+    await fs.writeFile(path.join(folderSrc, "partfile.bin"), big);
+
+    const registry = new TransportRegistry();
+    let sentFirst = false;
+    let releaseRead = null;
+    const origOpen = registry.local.openReadStream.bind(registry.local);
+    registry.local.openReadStream = (p, offset) => {
+      if (p.endsWith("partfile.bin") && offset === 0) {
+        let done = false;
+        return new Readable({
+          read() {
+            if (!done) {
+              done = true;
+              sentFirst = true;
+              this.push(big.subarray(0, 16384));
+              return;
+            }
+            releaseRead = () => this.destroy(new Error("paused"));
+          }
+        });
+      }
+      return origOpen(p, offset);
+    };
+
+    queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    const { jobIds } = queue.enqueue(
+      [{ sourceEndpoint: "local", sourcePath: folderSrc, destEndpoint: "local", destDir: dstDir, kind: "dir" }],
+      "overwrite"
+    );
+    await waitUntil(() => sentFirst);
+    await new Promise(r => setTimeout(r, 30));
+    await queue.action("pause", jobIds[0]);
+    if (releaseRead) releaseRead();
+    await waitUntil(() => queue.snapshot().jobs[0]?.status === "paused");
+
+    const childPart = path.join(dstDir, "dir", "partfile.bin.herdr-part");
+    assert.ok((await fs.stat(childPart)).size > 0);
+    await queue.action("cancel", jobIds[0]);
+    await assert.rejects(() => fs.stat(childPart), "Child .herdr-part must be deleted on cancel of paused folder job");
+
+    // Review #10: batch applyAll persists to remaining queued jobs across reload
+    registry.local.openReadStream = origOpen;
+    for (const f of ["x.txt", "y.txt"]) {
+      await fs.writeFile(path.join(srcDir, f), `new-${f}`);
+      await fs.writeFile(path.join(dstDir, f), `old-${f}`);
+    }
+    const { jobIds: batchIds } = queue.enqueue(
+      ["x.txt", "y.txt"].map(f => ({
+        sourceEndpoint: "local",
+        sourcePath: path.join(srcDir, f),
+        destEndpoint: "local",
+        destDir: dstDir,
+        kind: "file"
+      })),
+      "ask"
+    );
+    await waitUntil(() => queue.snapshot().jobs.find(j => j.id === batchIds[0])?.status === "awaiting_conflict");
+    await queue.resolveConflict(batchIds[0], "overwrite", true);
+    await queue.action("pause", batchIds[1]);
+    await queue.flushToDisk();
+
+    queue2 = new TransferQueue({ registry: new TransportRegistry(), queueFilePath: queueFile });
+    await queue2.loadFromDisk();
+    await queue2.action("resume", batchIds[1]);
+    await waitUntil(() => queue2.snapshot().jobs.find(j => j.id === batchIds[1])?.status === "completed");
+    assert.equal(await fs.readFile(path.join(dstDir, "y.txt"), "utf8"), "new-y.txt");
+  } finally {
+    await queue?.flushToDisk().catch(() => {});
+    await queue2?.flushToDisk().catch(() => {});
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("REMOTE_AGENT_PY handles resumed PUT (offset > 0) without closed-file error and checks total size", async t => {
+  const pyCheck = spawnSync("python3", ["--version"], { encoding: "utf8" });
+  if (pyCheck.status !== 0) {
+    t.skip("python3 not installed on PATH");
+    return;
+  }
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-py-resume-"));
+  const child = spawn("python3", ["-u", "-c", REMOTE_AGENT_PY], { stdio: ["pipe", "pipe", "pipe"] });
+  try {
+    const channel = new FramedChannel(child.stdin, child.stdout);
+    const full = makeTrickPayload();
+    const splitAt = 1024;
+    const dest = path.join(tmpDir, "resumed.bin");
+    const part = `${dest}.herdr-part`;
+    await fs.writeFile(part, full.subarray(0, splitAt));
+
+    const res = await channel.streamPut(
+      {
+        path: dest,
+        partPath: part,
+        offset: splitAt,
+        size: full.length - splitAt,
+        mtime: 1700000000000,
+        mode: 0o644
+      },
+      Readable.from([full.subarray(splitAt)]),
+      { computeSha256: false }
+    );
+    assert.equal(res.ok, true);
+    assert.deepEqual(await fs.readFile(dest), full);
+  } finally {
+    child.kill();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

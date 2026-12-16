@@ -72,7 +72,8 @@ export async function startDaemonServer({
   queueFilePath,
   idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   registry: customRegistry,
-  queue: customQueue
+  queue: customQueue,
+  onClosed
 }) {
   if (!lockfilePath) {
     throw new Error("lockfilePath is required");
@@ -238,6 +239,7 @@ export async function startDaemonServer({
       await queue.flushToDisk().catch(() => {});
       await registry.closeAll().catch(() => {});
       await removeLockfileIfOwned(lockfilePath, lockInfo);
+      if (typeof onClosed === "function") onClosed();
     })();
     return closingPromise;
   };
@@ -344,16 +346,18 @@ async function runEnsure(lockfilePath) {
 }
 
 async function runServe(lockfilePath) {
-  const daemon = await startDaemonServer({ lockfilePath });
+  const daemon = await startDaemonServer({
+    lockfilePath,
+    onClosed: () => {
+      process.exit(0);
+    }
+  });
   const shutdown = async () => {
     await daemon.close().catch(() => {});
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
-  daemon.server.on("close", () => {
-    setTimeout(() => process.exit(0), 50).unref();
-  });
 }
 
 const isEntrypoint =

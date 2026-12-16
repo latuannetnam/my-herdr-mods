@@ -246,6 +246,11 @@ while True:
                         continue
                 else:
                     actual_sha = None
+                    if offset > 0:
+                        part_total = os.stat(part).st_size
+                        if part_total != offset + size:
+                            reply({"ok": False, "error": f"Resumed part size mismatch ({part_total} != {offset + size})"})
+                            continue
                 if written != size:
                     reply({"ok": False, "error": "Incomplete write"})
                     continue
@@ -275,21 +280,88 @@ while True:
         reply({"ok": False, "error": str(exc)})
 `.trim();
 
-const POSIX_SH_FALLBACK = `
+export const POSIX_SH_FALLBACK = `
+HAS_FULLBLOCK=0
+if dd if=/dev/zero of=/dev/null bs=1 count=1 iflag=fullblock 2>/dev/null; then
+  HAS_FULLBLOCK=1
+fi
+
 json_get() {
   printf '%s' "$1" | awk -v k="$2" '
-    BEGIN { RS="\\""; FS=":" }
     {
-      # lightweight parser via python-free awk index scan
+      pat = "\\"" k "\\"[[:space:]]*:[[:space:]]*\\""
+      if (!match($0, pat)) exit
+      s = substr($0, RSTART + RLENGTH)
+      out = ""
+      i = 1
+      while (i <= length(s)) {
+        c = substr(s, i, 1)
+        if (c == "\\\\") {
+          i++
+          if (i <= length(s)) {
+            nc = substr(s, i, 1)
+            if (nc == "n") out = out "\\n"
+            else if (nc == "r") out = out "\\r"
+            else if (nc == "t") out = out "\\t"
+            else out = out nc
+          }
+        } else if (c == "\\"") {
+          break
+        } else {
+          out = out c
+        }
+        i++
+      }
+      printf "%s", out
     }
-  ' >/dev/null 2>&1
-  printf '%s' "$1" | sed -n "s/.*\\"$2\\"[[:space:]]*:[[:space:]]*\\"\\([^\\"]*\\)\\".*/\\1/p"
+  '
 }
 json_num() {
   printf '%s' "$1" | sed -n "s/.*\\"$2\\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p"
 }
+json_bool() {
+  printf '%s' "$1" | grep -q "\\"$2\\"[[:space:]]*:[[:space:]]*true"
+}
 json_esc() {
-  printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'
+  printf '%s' "$1" | awk '
+    BEGIN { ORS="" }
+    {
+      if (NR > 1) printf "\\\\n"
+      gsub(/\\\\/, "\\\\\\\\")
+      gsub(/"/, "\\\\\\"")
+      gsub(/\\t/, "\\\\t")
+      printf "%s", $0
+    }
+  '
+}
+json_paths_lines() {
+  printf '%s' "$1" | awk '
+    {
+      if (!match($0, /"paths"[[:space:]]*:[[:space:]]*\\[/)) exit
+      s = substr($0, RSTART + RLENGTH)
+      in_str = 0
+      out = ""
+      i = 1
+      while (i <= length(s)) {
+        c = substr(s, i, 1)
+        if (!in_str) {
+          if (c == "\\"") { in_str = 1; out = "" }
+          else if (c == "]") break
+        } else {
+          if (c == "\\\\") {
+            i++
+            if (i <= length(s)) out = out substr(s, i, 1)
+          } else if (c == "\\"") {
+            in_str = 0
+            print out
+          } else {
+            out = out c
+          }
+        }
+        i++
+      }
+    }
+  '
 }
 file_stat() {
   if stat -c '%s %Y %a' "$1" >/dev/null 2>&1; then
@@ -305,6 +377,35 @@ sha256_file() {
     shasum -a 256 "$1" | awk '{print $1}'
   else
     printf ''
+  fi
+}
+read_exact_to_file() {
+  sz="$1"; out_file="$2"; append="$3"
+  tmp_target="$out_file"
+  if [ "$sz" -eq 0 ]; then
+    if [ "$append" -eq 0 ]; then : > "$tmp_target"; fi
+    return 0
+  fi
+  if [ "$HAS_FULLBLOCK" -eq 1 ]; then
+    if [ "$append" -eq 1 ]; then
+      dd bs=65536 count=$((sz / 65536)) iflag=fullblock 2>/dev/null >> "$tmp_target" || return 1
+      rem=$((sz % 65536))
+      if [ "$rem" -gt 0 ]; then
+        dd bs="$rem" count=1 iflag=fullblock 2>/dev/null >> "$tmp_target" || return 1
+      fi
+    else
+      dd bs=65536 count=$((sz / 65536)) iflag=fullblock 2>/dev/null > "$tmp_target" || return 1
+      rem=$((sz % 65536))
+      if [ "$rem" -gt 0 ]; then
+        dd bs="$rem" count=1 iflag=fullblock 2>/dev/null >> "$tmp_target" || return 1
+      fi
+    fi
+  else
+    if [ "$append" -eq 1 ]; then
+      dd bs=1 count="$sz" 2>/dev/null >> "$tmp_target" || return 1
+    else
+      dd bs=1 count="$sz" 2>/dev/null > "$tmp_target" || return 1
+    fi
   fi
 }
 while IFS= read -r line; do
@@ -332,8 +433,16 @@ while IFS= read -r line; do
       fi
       ;;
     DELETE)
-      p=$(json_get "$line" "paths")
-      printf '{"ok":false,"error":"python3 required for batch DELETE on POSIX sh fallback"}\\n'
+      deleted=0
+      while IFS= read -r dp; do
+        [ -z "$dp" ] && continue
+        if [ -e "$dp" ] || [ -L "$dp" ]; then
+          rm -rf -- "$dp" && deleted=$((deleted + 1))
+        fi
+      done <<EOF_DEL
+$(json_paths_lines "$line")
+EOF_DEL
+      printf '{"ok":true,"deleted":%s}\\n' "$deleted"
       ;;
     STAT)
       p=$(json_get "$line" "path")
@@ -353,14 +462,20 @@ while IFS= read -r line; do
     LIST)
       p=$(json_get "$line" "path")
       [ -z "$p" ] && p="$HOME"
+      show_hidden=0
+      if json_bool "$line" "hidden"; then show_hidden=1; fi
       if [ ! -d "$p" ]; then
         printf '{"ok":false,"error":"Not a directory"}\\n'
       else
         printf '{"ok":true,"path":"%s","entries":[' "$(json_esc "$p")"
         first=1
+        count=0
+        trunc=false
         for e in "$p"/* "$p"/.[!.]* "$p"/..?*; do
           [ -e "$e" ] || [ -L "$e" ] || continue
           nm=\${e##*/}
+          if [ "$show_hidden" -eq 0 ] && [ "\${nm#.}" != "$nm" ]; then continue; fi
+          if [ "$count" -ge 5000 ]; then trunc=true; break; fi
           is_dir=false; is_link=false; tdir=false; sz=0; mt=0
           [ -L "$e" ] && is_link=true
           if [ -d "$e" ]; then is_dir=true; tdir=true; fi
@@ -369,9 +484,43 @@ while IFS= read -r line; do
           mt=$(printf '%s' "$st" | awk '{print $2 * 1000}')
           [ "$first" -eq 0 ] && printf ','
           first=0
+          count=$((count + 1))
           printf '{"name":"%s","dir":%s,"size":%s,"mtime":%s,"link":%s,"targetDir":%s}' "$(json_esc "$nm")" "$is_dir" "$sz" "$mt" "$is_link" "$tdir"
         done
-        printf '],"truncated":false}\\n'
+        printf '],"truncated":%s}\\n' "$trunc"
+      fi
+      ;;
+    WALK)
+      root=$(json_get "$line" "path")
+      if [ ! -d "$root" ]; then
+        printf '{"ok":false,"error":"Not a directory"}\\n'
+      else
+        dirs_json=""
+        files_json=""
+        dfirst=1
+        ffirst=1
+        skipped=0
+        while IFS= read -r item; do
+          [ -z "$item" ] && continue
+          rel=\${item#"$root"/}
+          if [ -L "$item" ]; then
+            skipped=$((skipped + 1))
+          elif [ -d "$item" ]; then
+            [ "$dfirst" -eq 0 ] && dirs_json="$dirs_json,"
+            dfirst=0
+            dirs_json="$dirs_json\\"$(json_esc "$rel")\\""
+          elif [ -f "$item" ]; then
+            st=$(file_stat "$item" 2>/dev/null || echo "0 0 644")
+            sz=$(printf '%s' "$st" | awk '{print $1}')
+            mt=$(printf '%s' "$st" | awk '{print $2 * 1000}')
+            [ "$ffirst" -eq 0 ] && files_json="$files_json,"
+            ffirst=0
+            files_json="$files_json{\\"rel\\":\\"$(json_esc "$rel")\\",\\"size\\":$sz,\\"mtime\\":$mt,\\"mode\\":420}"
+          fi
+        done <<EOF_WALK
+$(find "$root" -mindepth 1 2>/dev/null)
+EOF_WALK
+        printf '{"ok":true,"dirs":[%s],"files":[%s],"skippedSymlinks":%s}\\n' "$dirs_json" "$files_json" "$skipped"
       fi
       ;;
     GET)
@@ -400,12 +549,12 @@ while IFS= read -r line; do
       off=$(json_num "$line" "offset"); [ -z "$off" ] && off=0
       sz=$(json_num "$line" "size"); [ -z "$sz" ] && sz=0
       mkdir -p "$(dirname "$dest")" 2>/dev/null || true
-      if [ "$off" -gt 0 ]; then
-        head -c "$sz" >> "$part"
-      else
-        head -c "$sz" > "$part"
+      app=0; [ "$off" -gt 0 ] && app=1
+      if ! read_exact_to_file "$sz" "$part" "$app"; then
+        printf '{"ok":false,"error":"PUT stream read failed"}\\n'
+        continue
       fi
-      if printf '%s' "$line" | grep -q '"verifySha256":true'; then
+      if json_bool "$line" "verifySha256"; then
         IFS= read -r tr
         exp=$(json_get "$tr" "sha256")
         act=$(sha256_file "$part")
@@ -417,6 +566,12 @@ while IFS= read -r line; do
         mv -f "$part" "$dest"
         printf '{"ok":true,"sha256":"%s"}\\n' "$act"
       else
+        pst=$(file_stat "$part" 2>/dev/null || echo "0 0 644")
+        psz=$(printf '%s' "$pst" | awk '{print $1}')
+        if [ "$off" -gt 0 ] && [ "$psz" -ne $((off + sz)) ]; then
+          printf '{"ok":false,"error":"Resumed part size mismatch"}\\n'
+          continue
+        fi
         mv -f "$part" "$dest"
         printf '{"ok":true,"sha256":null}\\n'
       fi
@@ -589,43 +744,46 @@ export class FramedChannel {
     return this._enqueueOp(async () => {
       if (this.abortedErr) throw this.abortedErr;
       const offset = Number(req.offset || 0);
-      await this._writeLine({ op: "GET", path: req.path, offset });
-      const header = await this._readJsonLine();
-      if (!header?.ok) {
-        throw new Error(header?.error || "Remote GET failed");
-      }
-      const size = Number(header.size) || 0;
-      const writable = await writableFactory(header);
-      const hash = offset === 0 ? crypto.createHash("sha256") : null;
-      let remaining = size;
-
-      const writeToTarget = buf =>
-        new Promise((resolve, reject) => {
-          if (writable.destroyed) {
-            reject(new Error("Destination stream destroyed"));
-            return;
-          }
-          const ok = writable.write(buf);
-          if (ok) resolve();
-          else {
-            const onDrain = () => {
-              cleanup();
-              resolve();
-            };
-            const onErr = err => {
-              cleanup();
-              reject(err);
-            };
-            const cleanup = () => {
-              writable.off("drain", onDrain);
-              writable.off("error", onErr);
-            };
-            writable.on("drain", onDrain);
-            writable.on("error", onErr);
-          }
-        });
-
+      let inFrame = false;
+      let writable = null;
       try {
+        await this._writeLine({ op: "GET", path: req.path, offset });
+        const header = await this._readJsonLine();
+        if (!header?.ok) {
+          throw new Error(header?.error || "Remote GET failed");
+        }
+        inFrame = true;
+        const size = Number(header.size) || 0;
+        writable = await writableFactory(header);
+        const hash = offset === 0 ? crypto.createHash("sha256") : null;
+        let remaining = size;
+
+        const writeToTarget = buf =>
+          new Promise((resolve, reject) => {
+            if (writable.destroyed) {
+              reject(new Error("Destination stream destroyed"));
+              return;
+            }
+            const ok = writable.write(buf);
+            if (ok) resolve();
+            else {
+              const onDrain = () => {
+                cleanup();
+                resolve();
+              };
+              const onErr = err => {
+                cleanup();
+                reject(err);
+              };
+              const cleanup = () => {
+                writable.off("drain", onDrain);
+                writable.off("error", onErr);
+              };
+              writable.on("drain", onDrain);
+              writable.on("error", onErr);
+            }
+          });
+
         while (remaining > 0) {
           if (this.abortedErr) throw this.abortedErr;
           if (this.bufferedBytes === 0) {
@@ -639,6 +797,21 @@ export class FramedChannel {
           if (typeof onChunk === "function") onChunk(chunk.length);
           remaining -= chunk.length;
         }
+
+        let remoteSha = null;
+        if (offset === 0) {
+          const trailer = await this._readJsonLine();
+          if (!trailer?.ok) {
+            throw new Error(trailer?.error || "Remote GET trailer error");
+          }
+          remoteSha = trailer.sha256 || null;
+          const localSha = hash.digest("hex");
+          if (remoteSha && remoteSha !== localSha) {
+            throw new Error("SHA-256 mismatch on GET");
+          }
+        }
+        inFrame = false;
+
         await new Promise((resolve, reject) => {
           if (writable.writableFinished) {
             resolve();
@@ -660,29 +833,18 @@ export class FramedChannel {
           writable.on("error", onErr);
           writable.end();
         });
+
+        return {
+          size,
+          mtime: Number(header.mtime) || 0,
+          mode: Number(header.mode) || 0,
+          sha256: remoteSha || (hash ? hash.digest("hex") : null)
+        };
       } catch (err) {
-        if (typeof writable.destroy === "function") writable.destroy(err);
+        if (writable && typeof writable.destroy === "function") writable.destroy(err);
+        if (inFrame) this.abort(err);
         throw err;
       }
-
-      let remoteSha = null;
-      if (offset === 0) {
-        const trailer = await this._readJsonLine();
-        if (!trailer?.ok) {
-          throw new Error(trailer?.error || "Remote GET trailer error");
-        }
-        remoteSha = trailer.sha256 || null;
-        const localSha = hash.digest("hex");
-        if (remoteSha && remoteSha !== localSha) {
-          throw new Error("SHA-256 mismatch on GET");
-        }
-      }
-      return {
-        size,
-        mtime: Number(header.mtime) || 0,
-        mode: Number(header.mode) || 0,
-        sha256: remoteSha || (hash ? hash.digest("hex") : null)
-      };
     });
   }
 
@@ -692,47 +854,55 @@ export class FramedChannel {
       const offset = Number(req.offset || 0);
       const size = Number(req.size) || 0;
       const verifySha256 = Boolean(computeSha256 && offset === 0);
-      await this._writeLine({
-        op: "PUT",
-        path: req.path,
-        partPath: req.partPath,
-        offset,
-        size,
-        mtime: req.mtime,
-        mode: req.mode,
-        verifySha256
-      });
+      let inFrame = false;
+      try {
+        await this._writeLine({
+          op: "PUT",
+          path: req.path,
+          partPath: req.partPath,
+          offset,
+          size,
+          mtime: req.mtime,
+          mode: req.mode,
+          verifySha256
+        });
+        inFrame = true;
 
-      const hash = verifySha256 ? crypto.createHash("sha256") : null;
-      let sent = 0;
+        const hash = verifySha256 ? crypto.createHash("sha256") : null;
+        let sent = 0;
 
-      for await (const rawChunk of readable) {
-        if (this.abortedErr) throw this.abortedErr;
-        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-        if (chunk.length === 0) continue;
-        if (sent + chunk.length > size) {
-          throw new Error("Source stream exceeded declared PUT size");
+        for await (const rawChunk of readable) {
+          if (this.abortedErr) throw this.abortedErr;
+          const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+          if (chunk.length === 0) continue;
+          if (sent + chunk.length > size) {
+            throw new Error("Source stream exceeded declared PUT size");
+          }
+          if (hash) hash.update(chunk);
+          await this._writeRaw(chunk);
+          sent += chunk.length;
+          if (typeof onChunk === "function") onChunk(chunk.length);
         }
-        if (hash) hash.update(chunk);
-        await this._writeRaw(chunk);
-        sent += chunk.length;
-        if (typeof onChunk === "function") onChunk(chunk.length);
-      }
 
-      if (sent !== size) {
-        throw new Error(`Unexpected EOF on PUT source (sent ${sent} of ${size})`);
-      }
+        if (sent !== size) {
+          throw new Error(`Unexpected EOF on PUT source (sent ${sent} of ${size})`);
+        }
 
-      if (verifySha256) {
-        const digest = req.overrideExpectedSha256 || hash.digest("hex");
-        await this._writeLine({ sha256: digest });
-      }
+        if (verifySha256) {
+          const digest = req.overrideExpectedSha256 || hash.digest("hex");
+          await this._writeLine({ sha256: digest });
+        }
 
-      const res = await this._readJsonLine();
-      if (!res?.ok) {
-        throw new Error(res?.error || "Remote PUT failed");
+        const res = await this._readJsonLine();
+        inFrame = false;
+        if (!res?.ok) {
+          throw new Error(res?.error || "Remote PUT failed");
+        }
+        return { ok: true, sha256: res.sha256 || null };
+      } catch (err) {
+        if (inFrame) this.abort(err);
+        throw err;
       }
-      return { ok: true, sha256: res.sha256 || null };
     });
   }
 

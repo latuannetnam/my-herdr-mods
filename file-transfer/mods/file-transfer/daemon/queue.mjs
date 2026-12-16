@@ -178,6 +178,7 @@ export class TransferQueue {
         conflict: null,
         error: null,
         resumeFromPart: false,
+        currentPartPath: null,
         completedRels: [],
         _completedRelSet: new Set()
       };
@@ -199,7 +200,18 @@ export class TransferQueue {
     if (!job) throw new Error(`Job not found: ${jobId}`);
     if (applyAll) {
       job.conflictPolicy = resolution;
-      if (job.batchId) this.batchApplyAll.set(job.batchId, resolution);
+      if (job.batchId) {
+        this.batchApplyAll.set(job.batchId, resolution);
+        for (const j of this.jobs) {
+          if (
+            j.batchId === job.batchId &&
+            j.status !== "completed" &&
+            j.status !== "cancelled"
+          ) {
+            j.conflictPolicy = resolution;
+          }
+        }
+      }
     }
     const waiter = this.conflictWaiters.get(jobId);
     if (waiter) {
@@ -258,9 +270,10 @@ export class TransferQueue {
       case "retry": {
         const job = findJob();
         if (job.status === "failed" || job.status === "cancelled") {
+          const wasFailed = job.status === "failed";
           job.status = "queued";
           job.error = null;
-          job.resumeFromPart = job.status === "failed";
+          job.resumeFromPart = wasFailed;
           this._maybeFlush(true);
           this._kick();
         }
@@ -282,8 +295,9 @@ export class TransferQueue {
           await this.registry.recycleDataChannel(job.sourceEndpoint);
           await this.registry.recycleDataChannel(job.destEndpoint);
         } else if (job.status !== "completed" && job.status !== "cancelled") {
-          const partPath = `${job.destPath}.herdr-part`;
+          const partPath = job.currentPartPath || `${job.destPath}.herdr-part`;
           await this._deletePartQuietly(job.destEndpoint, partPath);
+          job.currentPartPath = null;
           job.status = "cancelled";
           job.finishedAt = Date.now();
           job.speedBps = 0;
@@ -547,6 +561,7 @@ export class TransferQueue {
 
         const partPath = `${targetFilePath}.herdr-part`;
         ctrl.currentPartPath = partPath;
+        job.currentPartPath = partPath;
         let offset = 0;
         if (job.resumeFromPart) {
           const pst = await dstTransport.stat(partPath);
@@ -616,6 +631,12 @@ export class TransferQueue {
                 onChunk: delta => recordProgress(rel, size, fileBytesRef, delta)
               }
             );
+            if (offset > 0) {
+              const pst = await fsp.stat(partPath);
+              if (pst.size !== size) {
+                throw new Error(`Resumed part size mismatch (${pst.size} != ${size})`);
+              }
+            }
             if (process.platform !== "win32" && typeof mode === "number" && mode > 0) {
               await fsp.chmod(partPath, mode).catch(() => {});
             }
@@ -660,6 +681,7 @@ export class TransferQueue {
 
         ctrl.abortStream = null;
         ctrl.currentPartPath = null;
+        job.currentPartPath = null;
         job.completedFiles += 1;
       };
 
@@ -758,13 +780,16 @@ export class TransferQueue {
       job.speedBps = 0;
       job.currentFile = null;
       if (ctrl.cancelRequested) {
-        await this._deletePartQuietly(job.destEndpoint, ctrl.currentPartPath || `${job.destPath}.herdr-part`);
+        await this._deletePartQuietly(job.destEndpoint, ctrl.currentPartPath || job.currentPartPath || `${job.destPath}.herdr-part`);
+        job.currentPartPath = null;
         job.status = "cancelled";
         job.finishedAt = Date.now();
       } else if (ctrl.pauseRequested) {
         job.status = "paused";
         job.resumeFromPart = true;
       } else {
+        await this.registry.recycleDataChannel(job.sourceEndpoint).catch(() => {});
+        await this.registry.recycleDataChannel(job.destEndpoint).catch(() => {});
         job.status = "failed";
         job.resumeFromPart = true;
         job.error = String(err?.message || err);
