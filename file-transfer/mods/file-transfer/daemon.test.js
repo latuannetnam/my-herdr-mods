@@ -13,6 +13,12 @@ import {
   createHashCounterTransform,
   FramedChannel
 } from "./daemon/framing.mjs";
+import {
+  LocalTransport,
+  SshDualChannelTransport,
+  HcViaTransport,
+  TransportRegistry
+} from "./daemon/transports.mjs";
 
 function sha256Hex(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -242,4 +248,246 @@ test("REMOTE_AGENT_PY handles real Python 3 binary framing, LIST/STAT/WALK, and 
     child.kill();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("LocalTransport list() caps at 5000 entries, marks symlinks, and survives dangling symlinks", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-local-list-"));
+  const transport = new LocalTransport();
+  try {
+    const bigDir = path.join(tmpDir, "big");
+    await fs.mkdir(bigDir);
+    await Promise.all(
+      Array.from({ length: 5005 }, (_, i) =>
+        fs.writeFile(path.join(bigDir, `f-${String(i).padStart(4, "0")}.txt`), "x")
+      )
+    );
+    const bigRes = await transport.list(bigDir, true);
+    assert.equal(bigRes.entries.length, 5000);
+    assert.equal(bigRes.truncated, true);
+
+    const linkDir = path.join(tmpDir, "links");
+    const targetSub = path.join(tmpDir, "target-sub");
+    await fs.mkdir(linkDir);
+    await fs.mkdir(targetSub);
+    await fs.writeFile(path.join(tmpDir, "real.bin"), Buffer.from("hello"));
+    await fs.symlink(targetSub, path.join(linkDir, "sub-link"));
+    await fs.symlink(path.join(tmpDir, "real.bin"), path.join(linkDir, "file-link"));
+    await fs.symlink(path.join(tmpDir, "does-not-exist"), path.join(linkDir, "dangling-link"));
+
+    const res = await transport.list(linkDir, true);
+    const subLink = res.entries.find(e => e.name === "sub-link");
+    const fileLink = res.entries.find(e => e.name === "file-link");
+    const dangling = res.entries.find(e => e.name === "dangling-link");
+    assert.equal(subLink.link, true);
+    assert.equal(subLink.targetDir, true);
+    assert.equal(fileLink.link, true);
+    assert.equal(fileLink.targetDir, false);
+    assert.equal(dangling.link, true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("LocalTransport walk() skips symlinks while preserving empty dirs, Unicode, spaces, and quotes; stat() dereferences direct symlink", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-local-walk-"));
+  const transport = new LocalTransport();
+  try {
+    const src = path.join(tmpDir, "src");
+    await fs.mkdir(path.join(src, "empty-dir"), { recursive: true });
+    await fs.mkdir(path.join(src, "nested"), { recursive: true });
+    await fs.writeFile(path.join(src, "tiếng-việt.bin"), Buffer.from([0, 1, 2, 3]));
+    await fs.writeFile(path.join(src, "nested", "it's (1).txt"), "ok");
+    const external = path.join(tmpDir, "external.bin");
+    await fs.writeFile(external, Buffer.alloc(123, 7));
+    await fs.symlink(external, path.join(src, "skip-me-link"));
+
+    const walkRes = await transport.walk(src);
+    assert.equal(walkRes.skippedSymlinks >= 1, true);
+    assert.equal(walkRes.dirs.includes("empty-dir"), true);
+    assert.equal(walkRes.files.some(f => f.rel === "tiếng-việt.bin"), true);
+    assert.equal(walkRes.files.some(f => f.rel === "nested/it's (1).txt"), true);
+    assert.equal(walkRes.files.some(f => f.rel === "skip-me-link"), false);
+
+    const directStat = await transport.stat(path.join(src, "skip-me-link"));
+    assert.equal(directStat.exists, true);
+    assert.equal(directStat.dir, false);
+    assert.equal(directStat.size, 123);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("LocalTransport writeStreamAtomic() writes .herdr-part, verifies SHA-256, sets mtime, and rolls back on mismatch", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-local-write-"));
+  const transport = new LocalTransport();
+  try {
+    const payload = makeTrickPayload();
+    const expectedSha = sha256Hex(payload);
+    const dest = path.join(tmpDir, "out.bin");
+    const part = `${dest}.herdr-part`;
+    const mtime = 1700000123000;
+
+    const okRes = await transport.writeStreamAtomic({
+      path: dest,
+      partPath: part,
+      offset: 0,
+      size: payload.length,
+      mtime,
+      mode: 0o644,
+      expectedSha256: expectedSha,
+      readable: chunkedReadable(payload, 31, 99)
+    });
+    assert.equal(okRes.sha256, expectedSha);
+    assert.deepEqual(await fs.readFile(dest), payload);
+    await assert.rejects(() => fs.stat(part));
+    const st = await fs.stat(dest);
+    assert.ok(Math.abs(st.mtimeMs - mtime) < 2000);
+
+    // Mismatch rollback preserves existing destination
+    await fs.writeFile(dest, "original-content");
+    await assert.rejects(
+      () =>
+        transport.writeStreamAtomic({
+          path: dest,
+          partPath: part,
+          offset: 0,
+          size: payload.length,
+          mtime,
+          mode: 0o644,
+          expectedSha256: "f".repeat(64),
+          readable: chunkedReadable(payload, 64, 128)
+        }),
+      /SHA-256 mismatch/
+    );
+    await assert.rejects(() => fs.stat(part));
+    assert.equal(await fs.readFile(dest, "utf8"), "original-content");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("SshDualChannelTransport separates Control and Data channels and recycleDataChannel kills only Data", async () => {
+  const spawned = [];
+  const spawnImpl = (cmd, args) => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const proc = {
+      pid: 1000 + spawned.length,
+      cmd,
+      args,
+      stdin,
+      stdout,
+      stderr,
+      killed: false,
+      exitCode: null,
+      listeners: new Map(),
+      on(ev, fn) {
+        if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+        this.listeners.get(ev).push(fn);
+        return this;
+      },
+      off(ev, fn) {
+        const arr = this.listeners.get(ev) || [];
+        this.listeners.set(ev, arr.filter(x => x !== fn));
+        return this;
+      },
+      kill() {
+        this.killed = true;
+        this.exitCode = 0;
+        stdin.end();
+        stdout.end();
+        for (const fn of this.listeners.get("close") || []) fn(0);
+      }
+    };
+    spawned.push(proc);
+
+    // Echo mock framing responder
+    let buf = Buffer.alloc(0);
+    let readingBytes = 0;
+    let pendingPut = null;
+    let waitPutTrailer = false;
+
+    const processBuf = () => {
+      while (true) {
+        if (readingBytes > 0) {
+          if (buf.length < readingBytes) return;
+          const chunk = buf.subarray(0, readingBytes);
+          buf = buf.subarray(readingBytes);
+          pendingPut.hash.update(chunk);
+          readingBytes = 0;
+          waitPutTrailer = true;
+          continue;
+        }
+        const nl = buf.indexOf(0x0a);
+        if (nl < 0) return;
+        const line = buf.subarray(0, nl).toString("utf8");
+        buf = buf.subarray(nl + 1);
+        if (waitPutTrailer) {
+          waitPutTrailer = false;
+          const tr = JSON.parse(line);
+          const actual = pendingPut.hash.digest("hex");
+          stdout.write(JSON.stringify({ ok: tr.sha256 === actual, sha256: actual }) + "\n");
+          pendingPut = null;
+          continue;
+        }
+        const req = JSON.parse(line);
+        if (req.op === "LIST") {
+          stdout.write(JSON.stringify({ ok: true, path: req.path, entries: [], truncated: false }) + "\n");
+        } else if (req.op === "STAT") {
+          stdout.write(JSON.stringify({ ok: true, exists: true, dir: false, size: 5, mtime: 1000, mode: 420 }) + "\n");
+        } else if (req.op === "GET") {
+          const data = Buffer.from("hello");
+          stdout.write(JSON.stringify({ ok: true, size: data.length, mtime: 1000, mode: 420 }) + "\n");
+          stdout.write(data);
+          stdout.write(JSON.stringify({ ok: true, sha256: sha256Hex(data) }) + "\n");
+        } else if (req.op === "PUT") {
+          pendingPut = { hash: crypto.createHash("sha256") };
+          readingBytes = req.size;
+        }
+      }
+    };
+    stdin.on("data", d => {
+      buf = Buffer.concat([buf, d]);
+      processBuf();
+    });
+    return proc;
+  };
+
+  const transport = new SshDualChannelTransport({ name: "remote-a", target: "remote-a" }, { spawnImpl });
+  const listRes = await transport.list("/home/user", false);
+  assert.equal(listRes.path, "/home/user");
+  assert.equal(spawned.length, 1); // Control channel only
+
+  const got = [];
+  const getRes = await transport.streamGet(
+    { path: "/home/user/hi.txt", offset: 0 },
+    () =>
+      new Writable({
+        write(c, _e, cb) {
+          got.push(Buffer.from(c));
+          cb();
+        }
+      })
+  );
+  assert.equal(Buffer.concat(got).toString("utf8"), "hello");
+  assert.equal(getRes.size, 5);
+  assert.equal(spawned.length, 2); // Control + Data channels
+
+  await transport.recycleDataChannel();
+  assert.equal(spawned[0].killed, false); // Control still alive
+  assert.equal(spawned[1].killed, true); // Data recycled
+
+  const statRes = await transport.stat("/home/user/hi.txt");
+  assert.equal(statRes.exists, true);
+  assert.equal(spawned.length, 2); // Reused existing Control channel
+
+  const putPayload = Buffer.from("world");
+  await transport.streamPut(
+    { path: "/home/user/w.txt", partPath: "/home/user/w.txt.herdr-part", offset: 0, size: 5, mtime: 1000, mode: 0o644 },
+    Readable.from([putPayload]),
+    { computeSha256: true }
+  );
+  assert.equal(spawned.length, 3); // Spawned fresh Data channel
+  await transport.close();
 });
