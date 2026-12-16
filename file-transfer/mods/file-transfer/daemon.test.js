@@ -20,6 +20,8 @@ import {
   TransportRegistry
 } from "./daemon/transports.mjs";
 import { TransferQueue } from "./daemon/queue.mjs";
+import { createDaemonClient } from "./daemon-client.js";
+import { DAEMON_VERSION, startDaemonServer } from "./transfer-daemon.mjs";
 
 function sha256Hex(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -817,6 +819,166 @@ test("TransferQueue relays Remote A -> Remote B strictly through RAM with zero l
     assert.equal(filesInTmp.some(f => f.endsWith(".herdr-part")), false);
     assert.equal(queue.snapshot().jobs[0].direction, "remote-to-remote");
   } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Daemon HTTP server enforces Bearer auth, supports full createDaemonClient round-trip, and returns 409 when busy", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-http-"));
+  const lockfilePath = path.join(tmpDir, "daemon.json");
+  const queueFilePath = path.join(tmpDir, "queue.json");
+  const srcDir = path.join(tmpDir, "src");
+  const dstDir = path.join(tmpDir, "dst");
+  await fs.mkdir(srcDir);
+  await fs.mkdir(dstDir);
+  const payload = crypto.randomBytes(64 * 1024);
+  const srcFile = path.join(srcDir, "item.bin");
+  await fs.writeFile(srcFile, payload);
+
+  const daemon = await startDaemonServer({ lockfilePath, queueFilePath, idleTimeoutMs: 60_000 });
+  try {
+    const { port, token } = daemon.lockInfo;
+    assert.equal(DAEMON_VERSION, "1.0.0");
+
+    // 401 without Bearer token and with wrong token
+    const unauth = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(unauth.status, 401);
+    const wrongAuth = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { Authorization: "Bearer wrong-token" }
+    });
+    assert.equal(wrongAuth.status, 401);
+
+    const client = createDaemonClient({ port, token });
+    const h = await client.health();
+    assert.equal(h.ok, true);
+    assert.equal(h.version, DAEMON_VERSION);
+
+    const sub = path.join(dstDir, "nested");
+    await client.mkdir({ endpoint: "local", path: sub });
+    const listed = await client.list({ endpoint: "local", path: dstDir, showHidden: true });
+    assert.equal(listed.entries.some(e => e.name === "nested" && e.dir), true);
+
+    const { jobIds } = await client.enqueue({
+      items: [{ sourceEndpoint: "local", sourcePath: srcFile, destEndpoint: "local", destDir: sub, kind: "file" }],
+      conflictPolicy: "overwrite"
+    });
+    assert.equal(jobIds.length, 1);
+
+    await waitUntil(async () => {
+      const snap = await client.queue();
+      return snap.jobs.find(j => j.id === jobIds[0])?.status === "completed";
+    });
+
+    const copied = path.join(sub, "item.bin");
+    const renamed = path.join(sub, "item-renamed.bin");
+    await client.rename({ endpoint: "local", from: copied, to: renamed });
+    assert.equal(sha256Hex(await fs.readFile(renamed)), sha256Hex(payload));
+
+    await client.remove({ endpoint: "local", paths: [renamed] });
+    await assert.rejects(() => fs.stat(renamed));
+
+    // Busy 409 check via mocked queue hasPendingWork
+    const origPending = daemon.queue.hasPendingWork.bind(daemon.queue);
+    daemon.queue.hasPendingWork = () => true;
+    await assert.rejects(() => client.shutdown(false), err => err.status === 409);
+    daemon.queue.hasPendingWork = origPending;
+
+    const shut = await client.shutdown(false);
+    assert.equal(shut.ok, true);
+  } finally {
+    await daemon.close().catch(() => {});
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Daemon idle watchdog removes lockfile only when pid and token still match", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-idle-"));
+  const lock1 = path.join(tmpDir, "d1.json");
+  const lock2 = path.join(tmpDir, "d2.json");
+
+  try {
+    const d1 = await startDaemonServer({
+      lockfilePath: lock1,
+      queueFilePath: path.join(tmpDir, "q1.json"),
+      idleTimeoutMs: 120
+    });
+    await waitUntil(async () => {
+      try {
+        await fs.stat(lock1);
+        return false;
+      } catch {
+        return true;
+      }
+    }, 3000, 20);
+    await d1.close().catch(() => {});
+
+    // Overwrite lock2 with a different token -> watchdog must NOT remove it
+    const d2 = await startDaemonServer({
+      lockfilePath: lock2,
+      queueFilePath: path.join(tmpDir, "q2.json"),
+      idleTimeoutMs: 150
+    });
+    await fs.writeFile(
+      lock2,
+      JSON.stringify({ pid: process.pid, port: 12345, token: "newer-daemon-token", version: DAEMON_VERSION })
+    );
+    await new Promise(r => setTimeout(r, 300));
+    const surviving = JSON.parse(await fs.readFile(lock2, "utf8"));
+    assert.equal(surviving.token, "newer-daemon-token");
+    await d2.close().catch(() => {});
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI --ensure starts detached daemon once and reuses same pid and port on second invocation", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-ensure-"));
+  const lockfilePath = path.join(tmpDir, "daemon.json");
+  const daemonScript = path.resolve("file-transfer/mods/file-transfer/transfer-daemon.mjs");
+
+  const runEnsure = () =>
+    new Promise((resolve, reject) => {
+      const proc = spawn(process.execPath, [daemonScript, "--ensure", lockfilePath], {
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let stdout = "";
+      let stderr = "";
+      proc.stdout.on("data", d => {
+        stdout += d.toString("utf8");
+      });
+      proc.stderr.on("data", d => {
+        stderr += d.toString("utf8");
+      });
+      proc.on("error", reject);
+      proc.on("close", code => {
+        if (code !== 0) reject(new Error(`--ensure exited ${code}: ${stderr}`));
+        else resolve(JSON.parse(stdout.trim()));
+      });
+    });
+
+  let info1 = null;
+  try {
+    info1 = await runEnsure();
+    assert.equal(info1.version, DAEMON_VERSION);
+    assert.ok(info1.pid > 0 && info1.port > 0 && info1.token.length === 64);
+
+    const info2 = await runEnsure();
+    assert.equal(info2.pid, info1.pid);
+    assert.equal(info2.port, info1.port);
+    assert.equal(info2.token, info1.token);
+
+    const client = createDaemonClient({ port: info1.port, token: info1.token });
+    const h = await client.health();
+    assert.equal(h.pid, info1.pid);
+    await client.shutdown(true);
+  } finally {
+    if (info1?.pid) {
+      try {
+        process.kill(info1.pid);
+      } catch {
+        // already shut down
+      }
+    }
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
