@@ -93,7 +93,7 @@ export function getContextLevel(usedPct) {
   return "low";
 }
 
-export function parseAgyContextLabel(rawLabel) {
+function parseContextLabel(rawLabel, provider) {
   if (!rawLabel || typeof rawLabel !== "string") return null;
   let parsed;
   try {
@@ -104,6 +104,10 @@ export function parseAgyContextLabel(rawLabel) {
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const compacted = Boolean(parsed.compacted);
+  if (provider === "codex" && (!parsed.cid || (!compacted && (
+    !Number.isSafeInteger(parsed.size) || parsed.size <= 0 ||
+    !Number.isSafeInteger(parsed.used) || parsed.used < 0
+  )))) return null;
   if (typeof parsed.pct !== "number" && typeof parsed.size !== "number" && !compacted) return null;
 
   const summaryTok = Math.max(0, Math.round(Number(parsed.summaryTok) || 0));
@@ -151,7 +155,7 @@ export function parseAgyContextLabel(rawLabel) {
       ? parsed.qts
       : null;
 
-  return {
+  const context = {
     pct,
     pctRounded,
     used,
@@ -177,6 +181,17 @@ export function parseAgyContextLabel(rawLabel) {
     level,
     pillText
   };
+  if (provider === "codex") {
+    // Preserve unknown breakdown fields so they render as unavailable.
+    for (const key of ["in", "cache", "cacheCreate", "out", "totIn", "totOut"]) {
+      if (!Number.isSafeInteger(parsed[key]) || parsed[key] < 0) context[key] = null;
+    }
+  }
+  return context;
+}
+
+export function parseAgyContextLabel(rawLabel) {
+  return parseContextLabel(rawLabel, "agy");
 }
 
 export function isLiveAgyTerminal(term, agentList) {
@@ -206,4 +221,29 @@ export function resolveAgyContextForTerminal(address, terminalList, agentList) {
 export function resolveFocusedAgyContext(focusedInfo, terminalList, agentList) {
   const addr = focusedInfo?.shown ?? focusedInfo?.terminal ?? null;
   return resolveAgyContextForTerminal(addr, terminalList, agentList);
+}
+
+export function resolveContextForTerminal(address, terminalList, agentList) {
+  if (!address) return null;
+  const term = terminalList?.find(t => t.address === address);
+  if (!term || term.state === "finished") return null;
+
+  const agent = agentList?.find(a => a.address === address);
+  const foreground = term.foreground;
+  const codex = agent?.app === "codex" || agent?.program?.key === "codex" ||
+    term.report?.app === "codex" || term.status?.app === "codex" ||
+    term.program?.key === "codex" || /^codex(\.exe)?$/i.test(foreground?.name ?? "") ||
+    (/^node(\.exe)?$/i.test(foreground?.name ?? "") &&
+      Array.isArray(foreground.argv) && /(?:^|[\\/])@openai[\\/]codex[\\/]bin[\\/]codex\.js$/i.test(foreground.argv[1] ?? ""));
+  if (codex) {
+    const ctx = parseContextLabel(term.labels?.["codex.ctx"], "codex");
+    return ctx ? { ...ctx, address, provider: "codex" } : null;
+  }
+
+  const agy = resolveAgyContextForTerminal(address, terminalList, agentList);
+  return agy ? { ...agy, provider: "agy" } : null;
+}
+
+export function resolveFocusedContext(focusedInfo, terminalList, agentList) {
+  return resolveContextForTerminal(focusedInfo?.shown ?? focusedInfo?.terminal, terminalList, agentList);
 }

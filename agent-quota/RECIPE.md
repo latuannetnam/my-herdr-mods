@@ -1,6 +1,6 @@
 # Agent Quota Hub
 
-A dual-role status bar and popup hub mod (`mods/agent-quota`) that displays live remaining quota pills for **Antigravity (`agy`)** and **OpenAI Codex (`codex`)** plus the focused Antigravity session's live **context window pill** (`Ctx 14% · 84k`) in the bottom status bar, and opens either the **Session Context** breakdown popup or the tabbed multi-provider **Quota Hub** popup (`All | AGY | Codex`) with GPU progress bars, reset countdowns, and account badges.
+A dual-role status bar and popup hub mod (`mods/agent-quota`) that displays remaining quota pills for **Antigravity (`agy`)** and **OpenAI Codex (`codex`)** and a **context window pill** (`Ctx 14% · 84k`) for the focused session. Click the context pill for a **Session Context** breakdown or a quota pill for the tabbed **Quota Hub** (`All | AGY | Codex`) with progress bars, reset countdowns, and account badges.
 
 ![Agent Quota Hub](preview.png)
 
@@ -11,13 +11,13 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
 - **Status bar (`28px` high, `14px` horizontal padding, `t.chrome` background, `1px` top border in `t.border`, `11.8px` text in `t.muted`):**
   - Left: active machine icon (`server.svg` or `monitor.svg`, `13px`) + machine name (`"This computer"` or remote host), git branch icon (`branch.svg`) + branch name, and agent count (`6px` dot + `"N agents"`, plus `"· M needs you"` in `t.blocked` when any agent is blocked).
   - Right: a horizontal strip of compact pills (`20px` high, `7px` horizontal padding, `6px` gap, `5px` radius, `t.surface` fill, `1px` `t.border` border) followed by the palette shortcut hint (`Ctrl+Shift+P  commands` in `t.dim`):
-    - Optional focused Antigravity Session Context pill (shown only when the focused terminal is actively running `agy` and has a valid `agy.ctx` label): `6px` status dot + `Ctx 14% · 84k` (or `Ctx Compacted` in `t.done` right after bare `/compact` until the next model turn; click opens the Session Context popup).
+    - Focused Session Context pill when the live agent has an `agy.ctx` or `codex.ctx` reading. A `6px` status dot precedes `Ctx 14% · 84k` or `Ctx Compacted` in `t.done`. Click to open the Session Context popup for that terminal.
     - Antigravity pill: `6px` status dot + `AGY G:93/61% · 3P:100/51%` (showing 5-hour / weekly remaining percentages for Gemini and Claude/GPT groups, collapsing `100/100%` to `100%`).
     - Codex pill: `6px` status dot + `Codex 100/88%` (showing 5-hour / weekly remaining percentages).
 - **Session Context popup (`kind: "popup"`, `430px` wide, up to `460px` intrinsic height, `t.popover` background):**
   - Header (`38px` high): colored status dot, `"Session Context"` (`13px` semibold), terminal address badge (`10px`, `t.dim`), and `"✕"` close button (`22×22px`).
   - Usage card (`t.surface`, `8px` radius): active model name + effort/`COMPACTED`/`>200k` badges, conversation title subtitle, `"Auto-Compact Usage"` percentage (matching `agy`'s auto-compaction ceiling, or `"Compacted · updates next turn"` right after bare `/compact`), and a `6px` proportional progress bar.
-  - Breakdown card (`t.surface`, `8px` radius): `Active Context` (`used / size (raw%)`), optional `Auto-Compact Ceiling` (when `AGY_CLI_AUTO_COMPACT_OVERRIDE` is configured), current input, cache read, optional cache creation, current output, cumulative session input/output totals, and optional estimated USD cost (or `Compaction Summary` tokens, `Context Window Size`, optional `Auto-Compact Ceiling`, cumulative session totals, and optional estimated cost while in the post-compaction state).
+  - Breakdown card (`t.surface`, `8px` radius) shows active context, input, cache reads and writes, output, and session input/output totals when available. AGY can also show its configured auto-compact ceiling, estimated USD cost, and compaction summary size. During compaction recovery the card shows the known window size and session totals.
 - **Quota Hub popup (`kind: "popup"`, `430px` wide, up to `460px` intrinsic height, `t.popover` background, `t.foreground` text):**
   - **Header (`38px` high, `14px` horizontal padding, `1px` bottom border):** `8px` accent dot (`t.accent`), `"Agent Quotas"` (`13px` semibold), `"↻ Refresh"` button (`11px`, `5px` radius, `t.selected`), and `"✕"` close button (`22×22px`).
   - **Tab bar (`34px` high, `12px` horizontal padding, `6px` gap, `1px` bottom border):** segmented pills for `All`, `● AGY`, and `● Codex` (`22px` high, `9px` horizontal padding, `5px` radius, `11px` text, `t.selected` when active).
@@ -39,7 +39,9 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
 - **Push-based Session Context & mid-turn quota overlay via `herdr-core` labels (zero extra polling):**
   - Antigravity CLI's `"title"` hook runs `node "<path>/herdr-ctx.mjs"` on state changes, piping live session JSON (including `context_window`, `quota`, and `plan_tier`) to `stdin`.
   - `herdr-ctx.mjs` extracts compact context metrics plus optional `ceil` (from `AGY_CLI_AUTO_COMPACT_OVERRIDE`), `tier`, and `q` (with a change-only `qts` timestamp), tails up to 128 KB of `transcript_path` (or `~/.gemini/antigravity-cli/brain/<cid>/.system_generated/logs/transcript.jsonl`) to detect when the conversation ends on a `CHECKPOINT` before any subsequent `PLANNER_RESPONSE` (marking `compacted: true` + `summaryTok` and suppressing stale pre-compaction `pct`/`used`/`in`/`cache`/`out`/`over200k`), compares against a per-terminal cache file in `os.tmpdir()` (`herdr-agy-ctx-<id>.json`), and runs `hc label <HC_TERMINAL_ID> agy.ctx=<json>` only when changed, while printing a clean plain-text terminal title to `stdout`.
-  - `herdr-app` pushes `terminals()` label updates reactively; `resolveFocusedAgyContext` resolves `focused().shown ?? focused().terminal` (both local and remote machines) and guards against stale labels once `agy` exits back to a shell, while `applyLiveAgyUpdates` overlays fresher local `agy.ctx` quota/tier updates onto the Antigravity snapshot between 3-minute polls.
+  - `herdr-app` pushes `terminals()` label updates reactively. `resolveFocusedContext` resolves `focused().shown ?? focused().terminal` on local and remote hosts and checks that the terminal still runs the associated agent. `applyLiveAgyUpdates` overlays fresher local `agy.ctx` quota and tier updates onto the Antigravity snapshot between 3-minute polls.
+  - The Codex bridge uses the hook's exact session ID and transcript path and publishes `codex.ctx` on `HC_TERMINAL_ID`. The popup displays used tokens as a percentage of the reported model window, with the latest usage separate from cumulative session totals. Cached input is included in Codex input.
+  - `SessionStart` clears the reading on startup or `/clear` and reloads usage on resume. A new chat shows no pill until it reports usage. `Ctrl+L` only clears the screen. `PostCompact` shows `Ctx Compacted` for either compaction trigger until a fresh reading appears beyond the recorded transcript offset. `SessionEnd` clears the current session. A popup stays attached to its original terminal and shows unavailable if that terminal loses its reading.
 - **Parallel zero-token polling:**
   - Status bar instance polls all registered providers concurrently (`Promise.allSettled`) on startup and every `180,000ms` (3 minutes), storing normalized state in `shared("agent.quotas")`.
   - If a refresh fails after a valid snapshot was already fetched, `mergeProviderResult` keeps the previous `snapshot` on screen while recording `status: "error"` and showing a subtle warning line in the popup.
@@ -49,7 +51,7 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
 
 ## Built from
 
-- **One self-opening mod**, `mods/agent-quota/`, with `mod.json` (`{ "place": "none", "overlay": { "kind": "popup", "width": 430, "height": 460 } }`), `main.js`, `helpers.js`, `helpers.test.js`, `herdr-ctx.mjs` (bridge script installed for `agy`'s `title` hook), and `providers/` (`index.js`, `agy.js`, `codex.js`).
+- **One self-opening mod**, `mods/agent-quota/`, with `mod.json` (`{ "place": "none", "overlay": { "kind": "popup", "width": 430, "height": 460 } }`), `main.js`, `helpers.js`, `helpers.test.js`, `herdr-ctx.mjs` (AGY title hook), `herdr-codex-ctx.mjs` (Codex lifecycle hooks), and `providers/` (`index.js`, `agy.js`, `codex.js`).
 - **Dual-role rendering in `main.js`:** Checks `Boolean(props()?.overlay)` (and `props()?.view === "context"` for the Session Context popup). When false, renders the status bar block (`"id": "status"` in the layout); when true, renders the requested popup overlay. Putting all roles in one mod avoids cross-mod relative imports rejected by Herdr's per-mod directory sandbox.
 - **Provider 1 — Antigravity (`providers/agy.js`):**
   - Runs `exec("node", ["-e", AGY_USAGE_SCRIPT], { timeout: 15000 })`, which spawns `agy usage --json` (`0` tokens, `num_turns: 0`, added in `agy` v1.5.22 — immune to `disableSlashCommands: true`) via `spawnSync` with `env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }` and `windowsHide: true`, automatically falling back to `agy -p /usage --output-format json` only on older `agy` builds that reject the `usage` subcommand.
@@ -59,7 +61,24 @@ This file is the brief: enough to build Agent Quota Hub from an empty folder. Th
   - Converts Codex's `usedPercent` (`0..100` used) to **remaining** fraction `(100 - usedPercent) / 100`, converts Unix-second `resetsAt` to ISO 8601 UTC strings, sorts the `"codex"` limit first, and extracts `planType` (`PLUS`, `PRO`), `rateLimitResetCredits.availableCount` (`2 resets`), credit balances, and `LIMIT REACHED` badges.
 - **Adding future harnesses (Claude Code, OpenCode, etc.):** Create `mods/agent-quota/providers/<id>.js` exporting `{ id, name, shortLabel, fetchRaw, parse }` and append it to `PROVIDERS` in `providers/index.js`.
 
-### Session Context Helper Setup (Windows & Linux)
+### Codex Session Context setup
+
+On each host that runs Codex inside Herdr, merge these entries into the existing `hooks` object in `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). Use the full, quoted path to the installed helper. The example uses Windows paths. On Linux or macOS, use the corresponding absolute paths, including the full path to Node if it comes from a version manager.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "node \"C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs\"", "timeout": 5 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "node \"C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs\"", "timeout": 5 }] }],
+    "PostCompact": [{ "hooks": [{ "type": "command", "command": "node \"C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs\"", "timeout": 5 }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "node \"C:/Users/you/.config/herdr-app/mods/agent-quota/herdr-codex-ctx.mjs\"", "timeout": 5 }] }]
+  }
+}
+```
+
+Restart Codex in Herdr and review and approve the added commands in `/hooks` if prompted. On versions supporting `PostModelRequest`, add the same command under that event for updates during long turns when the latest usage is already written to disk. Codex should start in the Herdr terminal's environment so the hook can see `HC_TERMINAL_ID` and find `hc`. A shared server launched from another environment may require starting Codex in that terminal with `--no-daemon`.
+
+### Antigravity Session Context Helper Setup (Windows & Linux)
 
 To stream the focused `agy` session's context window into the status bar, install `herdr-ctx.mjs` and wire it into `agy`'s `"title"` hook on every host (local and remote SSH machines) where you run `agy`:
 
@@ -150,11 +169,12 @@ Start a new (or restart an existing) `agy` session on that host so `agy` loads t
 - Herdr's `exec(cmd, args, opts)` accepts `{ cwd, on, timeout }` and does not pass custom `env` overrides. Wrap `agy usage --json` (and its `-p /usage` fallback) in `node -e` (`spawnSync` with `AGY_CLI_DISABLE_AUTO_UPDATE: 'true'` and `windowsHide: true`); otherwise, on Windows 11, `agy` spawns a `DETACHED_PROCESS` `--bg-updater` every 15 minutes whose child `agy --version` lacks `CREATE_NO_WINDOW` and briefly flashes a visible Windows Terminal window.
 - Guard `init()` with `checking()` from `"herdr"` so `herdr-app check` skips spawning background `agy`/`codex` processes and polling timers.
 - Disclose to the user before installing that this mod runs `node -e ...` (`agy usage --json` and `codex app-server`) every 3 minutes via `exec()`, and that `herdr-ctx.mjs` invokes `hc label` on `agy` state changes when `"title"` is configured.
+- The optional Codex hook reads up to 256 KiB from the named JSONL transcript, caches numeric readings and lifecycle state in the host's temp directory, and invokes `hc label` with a 1.5-second timeout. It publishes token counters, the model, and session ID. The transcript format can change across Codex releases. The pill is unavailable before the first usable reading or for sessions without a transcript. Reset timing depends on when the CLI dispatches `SessionStart`.
 - On Windows, `agy` runs `"title"` commands via `cmd /c` with Go escaping (so avoid inner double quotes and non-leading `~` paths). On Linux, `agy` runs `"title"` via `/bin/sh -c` without sourcing shell profiles, so version-managed `node` installs (`nvm`, `fnm`, `mise`, `volta`) must use the full path to the `node` binary as shown in **Session Context Helper Setup** above.
 
 ## Done when
 
-- `node --test mods/agent-quota/helpers.test.js` passes all 18 unit tests (remaining clamping, `AGY` pill formatting, `[weekly, 5h]` ordering & epoch-0 reset normalization, disabled buckets, `formatExecError`, `Codex` `usedPercent` → remaining conversion, epoch-second `resetsAt` conversion, multi-limit key ordering, `spendControlReached` level zeroing, transient error snapshot preservation, token count formatting, `agy.ctx` label parsing, stale-label guarding, `herdr-ctx.mjs` quota/tier extraction & cache syncing, `applyLiveAgyUpdates`, post-compaction `CHECKPOINT` tail detection & `Ctx Compacted` formatting, and `AGY_CLI_AUTO_COMPACT_OVERRIDE` ceiling parsing).
+- `node --test mods/agent-quota/helpers.test.js` passes, including Codex transcript parsing, partial writes, focus, clear, resume, compaction, and stale-session handling.
 - `herdr-app check mods/agent-quota` exits `0`.
-- Replacing `"mod": "workspace-status"` with `"mod": "agent-quota"` in the layout's `"id": "status"` block renders both `AGY` and `Codex` pills (plus the `Ctx` pill when an `agy` session with `agy.ctx` is focused) on the status bar with zero errors in `herdr-app status`.
+- Wiring `agent-quota` into the cloned layout's status block renders both quota pills and the focused session's context pill, with zero errors in `herdr-app status`. Open the popup, switch between two sessions in the same directory, and check that each keeps its own reading. In Codex, run `/compact`, send another prompt, then run `/clear` and confirm the fresh chat's reading starts independently. Use `herdr-app shot` to inspect the popup and status bar.
 - Clicking the `Ctx` pill or either quota pill opens its popup cleanly, and `Escape` or `✕` closes it cleanly.

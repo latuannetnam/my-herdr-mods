@@ -11,7 +11,9 @@ import {
   getContextLevel,
   parseAgyContextLabel,
   resolveAgyContextForTerminal,
-  resolveFocusedAgyContext
+  resolveFocusedAgyContext,
+  resolveFocusedContext,
+  resolveContextForTerminal
 } from "./helpers.js";
 import { parseAgyQuota, applyLiveAgyUpdates, agyProvider, AGY_USAGE_SCRIPT } from "./providers/agy.js";
 import { parseCodexQuota, codexProvider, CODEX_RPC_SCRIPT } from "./providers/codex.js";
@@ -27,6 +29,76 @@ import {
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readCodexContext, updateCodexContext } from "./herdr-codex-ctx.mjs";
+
+const tokenEvent = (used, cached = 10_000) => JSON.stringify({
+  type: "event_msg",
+  payload: {
+    type: "token_count",
+    info: {
+      model_context_window: 200_000,
+      last_token_usage: { input_tokens: used - 1_000, cached_input_tokens: cached, output_tokens: 1_000, total_tokens: used },
+      total_token_usage: { input_tokens: 500_000, output_tokens: 20_000, total_tokens: 520_000 }
+    }
+  }
+});
+
+test("Codex reads the latest complete usage in the session transcript", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-context-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const transcript = path.join(dir, "rollout.jsonl");
+  fs.writeFileSync(transcript, `"${"x".repeat(300_000)}"\n${tokenEvent(40_000)}\n${tokenEvent(50_000)}\n{"incomplete":`);
+  const { label } = readCodexContext(transcript);
+  assert.equal(label.used, 50_000);
+  assert.equal(label.size, 200_000);
+  assert.equal(label.in, 49_000);
+  assert.equal(label.cache, 10_000);
+  assert.equal(label.totIn, 500_000);
+  const partial = tokenEvent(70_000);
+  fs.writeFileSync(transcript, partial.slice(0, -2));
+  const boundary = fs.statSync(transcript).size;
+  fs.appendFileSync(transcript, `${partial.slice(-2)}\n`);
+  assert.equal(readCodexContext(transcript, boundary).label, null);
+});
+
+test("Codex context follows the session across clear, resume, and manual compaction", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-context-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const transcript = path.join(dir, "rollout.jsonl");
+  fs.writeFileSync(transcript, `${tokenEvent(50_000)}\n`);
+  const hook = { session_id: "one", transcript_path: transcript, model: "codex-model" };
+  const resumed = updateCodexContext({ ...hook, hook_event_name: "SessionStart", source: "resume" });
+  assert.equal(resumed.label.used, 50_000);
+  const compacted = updateCodexContext({ ...hook, hook_event_name: "PostCompact", trigger: "manual" }, resumed);
+  assert.equal(compacted.label.compacted, true);
+  assert.equal(updateCodexContext({ ...hook, hook_event_name: "Stop" }, compacted), null);
+  fs.appendFileSync(transcript, `${tokenEvent(18_000, 0)}\n`);
+  const next = updateCodexContext({ ...hook, hook_event_name: "Stop" }, compacted);
+  assert.equal(next.label.used, 18_000);
+  const cleared = updateCodexContext({ hook_event_name: "SessionStart", source: "clear", session_id: "two" }, next);
+  assert.deepEqual(cleared.label, { cid: "two" });
+  assert.equal(updateCodexContext({ ...hook, hook_event_name: "Stop" }, cleared), null);
+  assert.equal(updateCodexContext({ ...hook, hook_event_name: "SessionStart", source: "resume" }, cleared).label.used, 18_000);
+  assert.equal(updateCodexContext({ ...hook, hook_event_name: "PostModelRequest", agent_id: "subagent" }, next), null);
+  const ended = updateCodexContext({ ...hook, hook_event_name: "SessionEnd" }, next);
+  assert.deepEqual(ended.label, { cid: "one" });
+  assert.equal(updateCodexContext({ ...hook, hook_event_name: "Stop" }, ended), null);
+});
+
+test("Context resolves by focused terminal and ignores cleared or stale Codex labels", () => {
+  const term = { address: "remote/t1", report: { app: "codex" }, labels: {
+    "codex.ctx": JSON.stringify({ cid: "thread", used: 50_000, size: 200_000 })
+  } };
+  const ctx = resolveFocusedContext({ shown: term.address, terminal: "t2" }, [term], []);
+  assert.equal(ctx.provider, "codex");
+  assert.equal(ctx.pillText, "Ctx 25% · 50k");
+  assert.equal(resolveContextForTerminal(term.address, [{ ...term, report: null }], []), null);
+  assert.equal(resolveContextForTerminal(term.address, [{ ...term, labels: { "codex.ctx": '{"cid":"new"}' } }], []), null);
+  const npmCodex = { ...term, report: null, foreground: {
+    name: "node.exe", argv: ["node", "C:\\npm/node_modules/@openai/codex/bin/codex.js"]
+  } };
+  assert.equal(resolveContextForTerminal(term.address, [npmCodex], []).provider, "codex");
+});
 
 test("clampRemaining, getQuotaLevel, formatCountdown, and resolveActiveTab", () => {
   assert.equal(clampRemaining(1.4), 1);

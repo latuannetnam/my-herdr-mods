@@ -25,8 +25,8 @@ import {
   formatTokenCount,
   mergeProviderResult,
   resolveActiveTab,
-  resolveAgyContextForTerminal,
-  resolveFocusedAgyContext
+  resolveContextForTerminal,
+  resolveFocusedContext
 } from "./helpers.js";
 
 export default class AgentQuota extends View {
@@ -161,13 +161,13 @@ export default class AgentQuota extends View {
     const now = Date.now();
     const quotas = shared("agent.quotas") || {};
     const needs = list.filter(a => a.status === "blocked").length;
-    const ctx = resolveFocusedAgyContext(focused(), terminalList, list);
+    const ctx = resolveFocusedContext(focused(), terminalList, list);
     const label = (icon, text) =>
       h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
 
     const ctxPill = ctx
       ? h_flex()
-          .id("agy-context-pill")
+          .id("session-context-pill")
           .h(20)
           .px(7)
           .gap(6)
@@ -547,12 +547,14 @@ export default class AgentQuota extends View {
 
   renderContextPopup(p) {
     const t = theme();
-    const ctx =
-      resolveAgyContextForTerminal(p.terminal, terminals(), agents()) ??
-      resolveFocusedAgyContext(focused(), terminals(), agents());
+    const terminalList = terminals();
+    const agentList = agents();
+    const ctx = p.terminal
+      ? resolveContextForTerminal(p.terminal, terminalList, agentList)
+      : resolveFocusedContext(focused(), terminalList, agentList);
 
     const root = v_flex()
-      .id("agy-context-popup")
+      .id("session-context-popup")
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
@@ -623,7 +625,7 @@ export default class AgentQuota extends View {
               .justify_center()
               .text_size(11)
               .text_color(t.dim)
-              .child("No active Antigravity context for this terminal.")
+              .child("No active session context for this terminal.")
           )
       );
     }
@@ -644,7 +646,7 @@ export default class AgentQuota extends View {
         h_flex()
           .items_center()
           .gap(6)
-          .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12).child(ctx.model || "Antigravity"))
+          .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12).child(ctx.model || (ctx.provider === "codex" ? "Codex" : "Antigravity")))
           .when(Boolean(ctx.effort), el =>
             el.child(
               div()
@@ -702,9 +704,11 @@ export default class AgentQuota extends View {
           .justify_between()
           .items_center()
           .text_size(11)
-          .child(div().text_color(t.muted).child("Auto-Compact Usage"))
+          .child(div().text_color(t.muted).child(ctx.provider === "codex" ? "Context Window Used" : "Auto-Compact Usage"))
           .when(ctx.compacted, el =>
-            el.child(div().font_semibold().text_color(levelColor).child("Compacted · updates next turn"))
+            el.child(div().font_semibold().text_color(levelColor).child(
+              ctx.provider === "codex" ? "Compacted · awaiting usage" : "Compacted · updates next turn"
+            ))
           )
           .when(!ctx.compacted, el =>
             el.child(div().font_semibold().text_color(levelColor).child(`${ctx.pct}%`))
@@ -740,6 +744,8 @@ export default class AgentQuota extends View {
           ? `${Math.round((ctx.ceil / ctx.size) * 100)}% (${formatTokenCount(ctx.ceil)})`
           : formatTokenCount(ctx.ceil)
         : "";
+    const sessionTotal = [ctx.totIn, ctx.totOut].map(n => n === null ? "–" : formatTokenCount(n)).join(" / ");
+    const hasSessionTotal = ctx.totIn !== null || ctx.totOut !== null;
 
     const breakdownCard = v_flex()
       .flex_none()
@@ -756,18 +762,18 @@ export default class AgentQuota extends View {
           )
           .when(ctx.size > 0, el2 => el2.child(row("Context Window Size", formatTokenCount(ctx.size))))
           .when(ctx.ceil > 0, el2 => el2.child(row("Auto-Compact Ceiling", ceilValue)))
-          .child(row("Session Total (In / Out)", `${formatTokenCount(ctx.totIn)} / ${formatTokenCount(ctx.totOut)}`))
+          .when(hasSessionTotal, el2 => el2.child(row("Session Total (In / Out)", sessionTotal)))
           .when(ctx.cost !== null, el2 => el2.child(row("Estimated Cost", `$${ctx.cost.toFixed(4)}`)))
       )
       .when(!ctx.compacted, el =>
         el
           .when(ctx.size > 0 || ctx.used > 0, el2 => el2.child(row("Active Context", activeContextValue)))
           .when(ctx.ceil > 0, el2 => el2.child(row("Auto-Compact Ceiling", ceilValue)))
-          .child(row("Current Input Tokens", ctx.in.toLocaleString()))
-          .child(row("Cache Read Tokens", ctx.cache.toLocaleString()))
+          .when(ctx.in !== null, el2 => el2.child(row("Current Input Tokens", ctx.in?.toLocaleString())))
+          .when(ctx.cache !== null, el2 => el2.child(row("Cache Read Tokens", ctx.cache?.toLocaleString())))
           .when(ctx.cacheCreate > 0, el2 => el2.child(row("Cache Creation Tokens", ctx.cacheCreate.toLocaleString())))
-          .child(row("Current Output Tokens", ctx.out.toLocaleString()))
-          .child(row("Session Total (In / Out)", `${formatTokenCount(ctx.totIn)} / ${formatTokenCount(ctx.totOut)}`))
+          .when(ctx.out !== null, el2 => el2.child(row("Current Output Tokens", ctx.out?.toLocaleString())))
+          .when(hasSessionTotal, el2 => el2.child(row("Session Total (In / Out)", sessionTotal)))
           .when(ctx.cost !== null, el2 => el2.child(row("Estimated Cost", `$${ctx.cost.toFixed(4)}`)))
       );
 
