@@ -1,0 +1,8 @@
+{
+  "global": {
+    "alt-shift-t": {
+      "command": "mod.open",
+      "args": { "name": "file-transfer" }
+    }
+  }
+}

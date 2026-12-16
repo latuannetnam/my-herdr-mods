@@ -1,0 +1,24 @@
+{
+  "place": "none",
+  "focusable": true,
+  "overlay": {
+    "kind": "window",
+    "key": "file-transfer",
+    "width": 0.86,
+    "height": 0.84
+  },
+  "palette": [
+    {
+      "title": "File Transfer: Open Window",
+      "command": "mod.open",
+      "args": { "name": "file-transfer" },
+      "words": "scp sftp upload download remote files"
+    },
+    {
+      "title": "File Transfer: Open as Tab",
+      "command": "tab.new",
+      "args": { "name": "File Transfer", "mod": "file-transfer", "props": { "mode": "tab" } },
+      "words": "scp sftp upload download remote files tab"
+    }
+  ]
+}

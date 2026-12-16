@@ -162,7 +162,7 @@ export class TransferQueue {
         sourcePath: item.sourcePath,
         destDir: item.destDir,
         destPath,
-        kind: item.kind === "dir" ? "dir" : "file",
+        kind: item.kind === "dir" ? "dir" : item.kind === "auto" ? "auto" : "file",
         status: "queued",
         conflictPolicy: policy,
         totalBytes: 0,
@@ -662,6 +662,14 @@ export class TransferQueue {
         ctrl.currentPartPath = null;
         job.completedFiles += 1;
       };
+
+      if (job.kind === "auto") {
+        const autoSt = await srcTransport.stat(job.sourcePath);
+        if (!autoSt.exists || autoSt.dangling) {
+          throw new Error(`Source not accessible: ${job.sourcePath}`);
+        }
+        job.kind = autoSt.dir ? "dir" : "file";
+      }
 
       if (job.kind === "file") {
         job.status = "scanning";
