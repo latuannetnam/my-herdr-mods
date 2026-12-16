@@ -1,0 +1,159 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  isWindowsPath,
+  joinEndpointPath,
+  parentEndpointPath,
+  basenameEndpointPath,
+  splitBreadcrumbs,
+  translateWslPath,
+  isSelfOrDescendant,
+  nextConflictName,
+  sortEntries,
+  filterEntries,
+  computeSelection,
+  summarizeSelection,
+  formatBytes,
+  formatSpeed,
+  formatElapsed,
+  formatShortDate,
+  resolveTransferActionLabel,
+  findExistingTransferTab
+} from "./helpers.js";
+import { createDaemonClient } from "./daemon-client.js";
+
+test("Windows, POSIX, and WSL path helpers handle drive roots and quotes", () => {
+  assert.equal(isWindowsPath("D:\\Documents\\wiki"), true);
+  assert.equal(isWindowsPath("\\\\wsl.localhost\\Ubuntu\\home\\user"), true);
+  assert.equal(isWindowsPath("/home/user/wiki"), false);
+  assert.equal(joinEndpointPath("D:\\", "wiki's (1)"), "D:\\wiki's (1)");
+  assert.equal(joinEndpointPath("/home/user/", "wiki"), "/home/user/wiki");
+  assert.equal(joinEndpointPath("/", "tmp"), "/tmp");
+  assert.equal(parentEndpointPath("D:\\Documents\\wiki"), "D:\\Documents");
+  assert.equal(parentEndpointPath("D:\\"), null);
+  assert.equal(parentEndpointPath("\\\\wsl.localhost\\Ubuntu\\home\\user"), "\\\\wsl.localhost\\Ubuntu\\home");
+  assert.equal(parentEndpointPath("\\\\wsl.localhost\\Ubuntu"), null);
+  assert.equal(parentEndpointPath("/home/user"), "/home");
+  assert.equal(parentEndpointPath("/"), null);
+  assert.equal(basenameEndpointPath("D:\\Documents\\wiki"), "wiki");
+  assert.equal(basenameEndpointPath("/home/user/wiki/"), "wiki");
+  assert.equal(basenameEndpointPath("D:\\"), "D:\\");
+  assert.equal(basenameEndpointPath("/"), "/");
+  assert.equal(translateWslPath("/home/user/repo", "Ubuntu-24.04"), "\\\\wsl.localhost\\Ubuntu-24.04\\home\\user\\repo");
+  assert.deepEqual(splitBreadcrumbs("D:\\Documents\\wiki"), [
+    { label: "D:\\", path: "D:\\" },
+    { label: "Documents", path: "D:\\Documents" },
+    { label: "wiki", path: "D:\\Documents\\wiki" }
+  ]);
+  assert.deepEqual(splitBreadcrumbs("/home/user/wiki"), [
+    { label: "/", path: "/" },
+    { label: "home", path: "/home" },
+    { label: "user", path: "/home/user" },
+    { label: "wiki", path: "/home/user/wiki" }
+  ]);
+});
+
+test("isSelfOrDescendant blocks same-endpoint self and descendant copies case-insensitively on Windows", () => {
+  assert.equal(isSelfOrDescendant("D:\\Wiki", "d:\\wiki\\sub", true), true);
+  assert.equal(isSelfOrDescendant("D:\\Wiki", "D:\\Wiki", true), true);
+  assert.equal(isSelfOrDescendant("D:\\Wiki", "D:\\Wiki2", true), false);
+  assert.equal(isSelfOrDescendant("/home/a", "/home/a/b", false), true);
+  assert.equal(isSelfOrDescendant("/home/a", "/home/a", false), true);
+  assert.equal(isSelfOrDescendant("/home/a", "/home/ab", false), false);
+});
+
+test("nextConflictName generates unique name (N).ext suffixes", () => {
+  const existing = new Set(["config.txt", "config (1).txt", "archive.tar.gz"]);
+  assert.equal(nextConflictName("config.txt", existing), "config (2).txt");
+  assert.equal(nextConflictName("Makefile", new Set(["Makefile"])), "Makefile (1)");
+  assert.equal(nextConflictName("archive.tar.gz", existing), "archive.tar (1).gz");
+  assert.equal(nextConflictName(".gitignore", new Set([".gitignore"])), ".gitignore (1)");
+});
+
+test("sortEntries keeps directories first and filterEntries respects dotfiles and query", () => {
+  const entries = [
+    { name: "b.txt", dir: false, size: 200, mtime: 10 },
+    { name: ".env", dir: false, size: 50, mtime: 30 },
+    { name: "docs", dir: true, size: 0, mtime: 20 }
+  ];
+  const hiddenFiltered = filterEntries(entries, "", false);
+  assert.deepEqual(hiddenFiltered.map(e => e.name), ["b.txt", "docs"]);
+  const sorted = sortEntries(entries, "name", "asc");
+  assert.deepEqual(sorted.map(e => e.name), ["docs", ".env", "b.txt"]);
+  assert.deepEqual(filterEntries(sorted, "TXT", true).map(e => e.name), ["b.txt"]);
+  const bySizeDesc = sortEntries(entries, "size", "desc");
+  assert.deepEqual(bySizeDesc.map(e => e.name), ["docs", "b.txt", ".env"]);
+});
+
+test("computeSelection supports click, ctrl toggle, and shift range, and summarizeSelection sums sizes", () => {
+  const entries = [
+    { name: "a.bin", dir: false, size: 1024 },
+    { name: "dir", dir: true, size: 0 },
+    { name: "b.bin", dir: false, size: 2048 }
+  ];
+  let state = computeSelection(entries, new Set(), null, 0, {});
+  assert.deepEqual([...state.selected], ["a.bin"]);
+  state = computeSelection(entries, state.selected, state.anchorIndex, 2, { shift: true });
+  assert.deepEqual([...state.selected], ["a.bin", "dir", "b.bin"]);
+  state = computeSelection(entries, state.selected, state.anchorIndex, 1, { control: true });
+  assert.deepEqual([...state.selected], ["a.bin", "b.bin"]);
+  assert.deepEqual(summarizeSelection(entries, state.selected), {
+    selectedCount: 2,
+    totalCount: 3,
+    selectedBytes: 3072,
+    totalBytes: 3072
+  });
+});
+
+test("formatting, CTA label, and findExistingTransferTab behave per spec", () => {
+  assert.equal(formatBytes(1536), "1.5 KB");
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatSpeed(46766080), "44.6 MB/s");
+  assert.equal(formatSpeed(0), "—");
+  assert.equal(formatElapsed(6200), "00:06");
+  assert.equal(formatElapsed(3665000), "1:01:05");
+  assert.match(formatShortDate(Date.UTC(2026, 1, 16, 8, 5)), /^\d{2}\.\d{2}\s\d{2}:\d{2}$/);
+  assert.equal(resolveTransferActionLabel("local", "remote-a", 3, "left"), "↑ Upload (3)");
+  assert.equal(resolveTransferActionLabel("remote-a", "local", 2, "right"), "↓ Download (2)");
+  assert.equal(resolveTransferActionLabel("remote-b", "remote-a", 4, "left"), "→ Send to remote-a (4)");
+  assert.equal(resolveTransferActionLabel("remote-b", "remote-a", 4, "right"), "← Send to remote-a (4)");
+  const hit = findExistingTransferTab(
+    [{ id: "s1", active: true, tabs: [{ id: "t1" }, { id: "t2" }] }],
+    [{ tab: "t2", mod: "file-transfer" }]
+  );
+  assert.deepEqual(hit, { spaceId: "s1", tabId: "t2" });
+  assert.equal(
+    findExistingTransferTab(
+      [{ id: "s1", active: false, tabs: [{ id: "t2" }] }],
+      [{ tab: "t2", mod: "file-transfer" }]
+    ),
+    null
+  );
+});
+
+test("createDaemonClient attaches bearer token and surfaces non-2xx errors", async () => {
+  const calls = [];
+  const client = createDaemonClient({
+    port: 54321,
+    token: "secret-tok",
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      if (url.endsWith("/fail") || (typeof init?.body === "string" && init.body.includes('"/fail"'))) {
+        return { ok: false, status: 409, json: async () => ({ error: "Busy" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+  });
+  assert.deepEqual(await client.health(), { ok: true });
+  assert.equal(calls[0].url, "http://127.0.0.1:54321/health");
+  assert.equal(calls[0].init.headers.Authorization, "Bearer secret-tok");
+  assert.deepEqual(await client.machines(true), { ok: true });
+  assert.equal(calls[1].url, "http://127.0.0.1:54321/machines?refresh=1");
+  await assert.rejects(() => client.list({ endpoint: "local", path: "/fail" }), /Busy/);
+  const errClient = createDaemonClient({
+    port: 54321,
+    token: "secret-tok",
+    fetchImpl: async () => ({ ok: false, status: 409, json: async () => ({ error: "Busy" }) })
+  });
+  await assert.rejects(() => errClient.health(), /Busy/);
+});
