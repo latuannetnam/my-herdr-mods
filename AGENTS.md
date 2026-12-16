@@ -6,13 +6,14 @@ Whenever you build a new mod or improve an existing mod in this repository, **fo
 
 ---
 
-## 1. Read the Installed Herdr Runtime Docs First
+## 1. Always Read the Installed Herdr Instructions First
 
-Before writing or modifying any GPUI/Herdr code, read the user's live Herdr app documentation and type definitions in `~/.config/herdr-app` (on Windows: `$HOME\.config\herdr-app`, or `$env:HERDR_APP_HOME` if set):
+At the start of every task in this repository, **read the installed Herdr `AGENTS.md`** before proceeding. This applies to read-only tasks and documentation changes as well as code changes. Use `$HERDR_APP_HOME` if set (`$env:HERDR_APP_HOME` in PowerShell). Otherwise use `~/.config/herdr-app` (`$HOME\.config\herdr-app` on Windows). Follow the installed guide's instruction to read `AGENTS.local.md` if it exists alongside it.
 
-1. `~/.config/herdr-app/AGENTS.md` — Herdr's runtime rules, layout schema, commands, and `RECIPE.md` specification.
-2. `~/.config/herdr-app/herdr.d.ts` — Host APIs (`spaces`, `panes`, `agents`, `terminals`, `theme`, `exec`, `readTextFile`, `watchFolder`, `shared`, `setShared`, `openOverlay`, `closeOverlay`, `props`, `run`, etc.).
-3. `~/.config/herdr-app/gpui-kit.d.ts` — Exact `gpui-kit` and `gpui-base` element builders and style methods for the installed `gpui-shell` version.
+Before writing or modifying any GPUI/Herdr code, also read both type definitions from that same directory.
+
+- `herdr.d.ts` describes the installed host APIs, including `spaces`, `panes`, `agents`, `theme`, `exec`, `shared`, `openOverlay`, `props`, and `run`.
+- `gpui-kit.d.ts` describes the `gpui-kit` and `gpui-base` element builders and style methods for the installed `gpui-shell` version.
 
 > **Never guess GPUI or Herdr APIs.** There is no DOM, HTML, CSS, Node standard library inside `main.js`, or `setTimeout` (use `cx.timer.every` / `cx.timer.after`). Only methods declared in `gpui-kit.d.ts` and `herdr.d.ts` exist at runtime.
 
