@@ -512,6 +512,7 @@ test("TransferQueue performs >2 MiB Local -> Local binary transfer and ignores s
   await fs.mkdir(srcDir);
   await fs.mkdir(dstDir);
 
+  let queue = null;
   try {
     const bigPayload = Buffer.concat([
       Buffer.from('\x00\n{"ok":false}\n', "utf8"),
@@ -524,7 +525,7 @@ test("TransferQueue performs >2 MiB Local -> Local binary transfer and ignores s
     await fs.writeFile(`${dstFile}.herdr-part`, Buffer.from("stale-corrupt-fragment"));
 
     const registry = new TransportRegistry();
-    const queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    queue = new TransferQueue({ registry, queueFilePath: queueFile });
     const { jobIds } = queue.enqueue(
       [{ sourceEndpoint: "local", sourcePath: srcFile, destEndpoint: "local", destDir: dstDir, kind: "file" }],
       "overwrite"
@@ -537,6 +538,7 @@ test("TransferQueue performs >2 MiB Local -> Local binary transfer and ignores s
     assert.equal(sha256Hex(await fs.readFile(dstFile)), sha256Hex(bigPayload));
     await assert.rejects(() => fs.stat(`${dstFile}.herdr-part`));
   } finally {
+    await queue?.flushToDisk().catch(() => {});
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -549,6 +551,7 @@ test("TransferQueue Pause/Resume preserves .herdr-part and Cancel deletes .herdr
   await fs.mkdir(srcDir);
   await fs.mkdir(dstDir);
 
+  let queue = null;
   try {
     const payload = crypto.randomBytes(512 * 1024);
     const srcFile = path.join(srcDir, "stream.bin");
@@ -578,7 +581,7 @@ test("TransferQueue Pause/Resume preserves .herdr-part and Cancel deletes .herdr
       return origOpen(p, offset);
     };
 
-    const queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    queue = new TransferQueue({ registry, queueFilePath: queueFile });
     const { jobIds } = queue.enqueue(
       [{ sourceEndpoint: "local", sourcePath: srcFile, destEndpoint: "local", destDir: dstDir, kind: "file" }],
       "overwrite"
@@ -615,6 +618,7 @@ test("TransferQueue Pause/Resume preserves .herdr-part and Cancel deletes .herdr
     await assert.rejects(() => fs.stat(`${cancelDst}.herdr-part`));
     await assert.rejects(() => fs.stat(cancelDst));
   } finally {
+    await queue?.flushToDisk().catch(() => {});
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -628,6 +632,7 @@ test("TransferQueue recovers running job as paused from disk and caps history at
   const payload = crypto.randomBytes(128 * 1024);
   await fs.writeFile(srcFile, payload);
 
+  let queue = null;
   try {
     const historyJobs = Array.from({ length: 55 }, (_, i) => ({
       id: `done_${i}`,
@@ -682,7 +687,7 @@ test("TransferQueue recovers running job as paused from disk and caps history at
     await fs.writeFile(queueFile, JSON.stringify({ nextSeq: 100, jobs: [...historyJobs, runningJob] }));
 
     const registry = new TransportRegistry();
-    const queue = new TransferQueue({ registry, queueFilePath: queueFile, maxHistory: 50 });
+    queue = new TransferQueue({ registry, queueFilePath: queueFile, maxHistory: 50 });
     await queue.loadFromDisk();
 
     const snap = queue.snapshot();
@@ -695,6 +700,7 @@ test("TransferQueue recovers running job as paused from disk and caps history at
     await waitUntil(() => queue.snapshot().jobs.find(j => j.id === "job_running")?.status === "completed");
     assert.equal(sha256Hex(await fs.readFile(runningJob.destPath)), sha256Hex(payload));
   } finally {
+    await queue?.flushToDisk().catch(() => {});
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -707,6 +713,7 @@ test("TransferQueue resolves batch applyAll conflicts and merges folders without
   await fs.mkdir(srcDir);
   await fs.mkdir(dstDir);
 
+  let queue = null;
   try {
     // 3 colliding files in one batch
     for (const name of ["a.txt", "b.txt", "c.txt"]) {
@@ -715,7 +722,7 @@ test("TransferQueue resolves batch applyAll conflicts and merges folders without
     }
 
     const registry = new TransportRegistry();
-    const queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    queue = new TransferQueue({ registry, queueFilePath: queueFile });
     const { jobIds } = queue.enqueue(
       ["a.txt", "b.txt", "c.txt"].map(name => ({
         sourceEndpoint: "local",
@@ -756,6 +763,7 @@ test("TransferQueue resolves batch applyAll conflicts and merges folders without
     assert.equal(await fs.readFile(path.join(folderDst, "clash (1).txt"), "utf8"), "incoming-clash");
     assert.equal(await fs.readFile(path.join(folderDst, "added.txt"), "utf8"), "brand-new");
   } finally {
+    await queue?.flushToDisk().catch(() => {});
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -803,12 +811,13 @@ test("TransferQueue relays Remote A -> Remote B strictly through RAM with zero l
     recycleDataChannel: async () => {}
   });
 
+  let queue = null;
   try {
     const registry = new TransportRegistry();
     registry.remotes.set("remote-a", makeMockRemote("remote-a", storeA));
     registry.remotes.set("remote-b", makeMockRemote("remote-b", storeB));
 
-    const queue = new TransferQueue({ registry, queueFilePath: queueFile });
+    queue = new TransferQueue({ registry, queueFilePath: queueFile });
     const { jobIds } = queue.enqueue(
       [{ sourceEndpoint: "remote-a", sourcePath: "/a/model.bin", destEndpoint: "remote-b", destDir: "/b", kind: "file" }],
       "overwrite"
@@ -819,6 +828,7 @@ test("TransferQueue relays Remote A -> Remote B strictly through RAM with zero l
     assert.equal(filesInTmp.some(f => f.endsWith(".herdr-part")), false);
     assert.equal(queue.snapshot().jobs[0].direction, "remote-to-remote");
   } finally {
+    await queue?.flushToDisk().catch(() => {});
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

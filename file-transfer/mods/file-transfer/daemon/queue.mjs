@@ -752,7 +752,7 @@ export class TransferQueue {
       job.status = "completed";
       job.finishedAt = Date.now();
       this._recordEvent("completed", job);
-      this._maybeFlush(true);
+      await this.flushToDisk().catch(() => {});
     } catch (err) {
       job.elapsedMs = baseElapsed + (Date.now() - runStart);
       job.speedBps = 0;
@@ -770,7 +770,7 @@ export class TransferQueue {
         job.error = String(err?.message || err);
         this._recordEvent("failed", job);
       }
-      this._maybeFlush(true);
+      await this.flushToDisk().catch(() => {});
     } finally {
       if (this.activeControl === ctrl) {
         this.activeControl = null;

@@ -10,6 +10,7 @@ Each mod folder is laid out like `~/.config/herdr-app` (without a `layouts/` fol
 | --- | --- | --- |
 | [**my-files**](my-files/) | Lazy file browser for the focused pane's folder with native GPUI Markdown (`TextView.markdown`) rendering, a `Preview \| Raw` toggle, live reload on disk changes, and clickable relative/external links. | `Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/latuannetnam/my-herdr-mods--my-files` |
 | [**agent-quota**](agent-quota/) | AGY and Codex quota pills, a live context meter for the focused AGY or Codex chat, and a tabbed Quota Hub popup (`All \| AGY \| Codex`). See the [recipe](agent-quota/RECIPE.md) for context hook setup. | `Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/latuannetnam/my-herdr-mods--agent-quota` |
+| [**file-transfer**](file-transfer/) | Standalone WinSCP-style dual-pane file browser and persistent transfer queue (`Local ↔ Remote`, `Remote ↔ Remote` RAM relay, `Local ↔ Local`) with streaming SHA-256 verification, `.herdr-part` Pause/Resume, conflict resolution, and optional `agent-quota`/`my-files` hooks. | `Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/latuannetnam/my-herdr-mods--file-transfer` |
 
 ### Codex context in Herdr
 
@@ -29,14 +30,20 @@ my-herdr-mods/
     ├── RECIPE.md
     ├── preview.png
     └── mods/agent-quota/
+└── file-transfer/
+    ├── RECIPE.md
+    ├── preview.png
+    ├── keys.json
+    └── mods/file-transfer/
 ```
 
 ## Testing
 
-Both mods include zero-dependency Node.js (`node:test`) unit test suites:
+All mods include zero-dependency Node.js (`node:test`) unit/integration test suites:
 
 ```sh
-node --test my-files/mods/my-files/helpers.test.js agent-quota/mods/agent-quota/helpers.test.js
+node --test my-files/mods/my-files/helpers.test.js agent-quota/mods/agent-quota/helpers.test.js file-transfer/mods/file-transfer/helpers.test.js file-transfer/mods/file-transfer/daemon.test.js
 herdr-app check my-files/mods/my-files
 herdr-app check agent-quota/mods/agent-quota
+herdr-app check file-transfer/mods/file-transfer
 ```
