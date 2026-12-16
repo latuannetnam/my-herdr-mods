@@ -1,0 +1,13 @@
+# Copy this file to .sensitive-patterns.local (gitignored) to add machine-specific
+# or private keywords/patterns that must never be committed or shown in screenshots.
+#
+# Supported formats (one pattern per line):
+#   # Comment line
+#   literal-hostname        (case-insensitive literal match with word/segment boundaries)
+#   /custom-regex/i         (regular expression)
+#
+# Examples (keep real names only inside .sensitive-patterns.local, never here):
+# my-work-laptop
+# internal-gateway
+# my-private-project
+# /corp-[a-z0-9-]+/i

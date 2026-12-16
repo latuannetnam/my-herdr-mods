@@ -246,7 +246,9 @@ export function formatWindowTitle(payload) {
   if (convTitle) return convTitle;
 
   const dir = payload?.workspace?.current_dir || payload?.cwd || "";
-  const base = clean(dir ? path.basename(dir.replace(/[\\/]+$/, "")) || dir : "");
+  const trimmed = dir.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const base = clean(parts.length ? parts[parts.length - 1] : trimmed);
   if (base) return base;
 
   return "Antigravity";

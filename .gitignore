@@ -4,3 +4,38 @@ jsconfig.json
 tsconfig.json
 node_modules/
 .DS_Store
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+*.secrets
+secrets.json
+credentials.json
+
+# Herdr runtime state and logs
+shared.json
+settings.json
+view.json
+window.json
+windows.json
+seen.json
+installed.json
+update-notes*.json
+update-notes-cache.md
+*.error
+data/
+
+# Raw / unredacted screenshots
+*.raw.png
+*.orig.png
+*-raw.png
+*-unredacted.png
+
+# Local machine-specific sensitive keyword deny-list (never commit)
+.sensitive-patterns.local
