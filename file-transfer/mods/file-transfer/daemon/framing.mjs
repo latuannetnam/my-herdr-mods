@@ -1,0 +1,752 @@
+import crypto from "node:crypto";
+import { Transform } from "node:stream";
+
+export const CHUNK_SIZE = 262144; // 256 KB
+
+export function createHashCounterTransform(onBytes) {
+  const hash = crypto.createHash("sha256");
+  let bytes = 0;
+  const transform = new Transform({
+    highWaterMark: CHUNK_SIZE,
+    transform(chunk, _encoding, callback) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      hash.update(buf);
+      bytes += buf.length;
+      if (typeof onBytes === "function") {
+        try {
+          onBytes(buf.length, bytes);
+        } catch {
+          // ignore observer errors
+        }
+      }
+      callback(null, buf);
+    }
+  });
+  let cachedDigest = null;
+  transform.digestHex = () => {
+    if (cachedDigest === null) cachedDigest = hash.digest("hex");
+    return cachedDigest;
+  };
+  transform.totalBytes = () => bytes;
+  return transform;
+}
+
+export const REMOTE_AGENT_PY = `
+import sys, os, json, hashlib, shutil, stat as pystat
+
+inp = sys.stdin.buffer
+out = sys.stdout.buffer
+CHUNK = 262144
+
+def reply(obj):
+    out.write((json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\\n").encode("utf-8"))
+    out.flush()
+
+def read_line():
+    line = inp.readline()
+    if not line:
+        return None
+    return line.decode("utf-8").rstrip("\\r\\n")
+
+def read_exact(n):
+    rem = n
+    chunks = []
+    while rem > 0:
+        b = inp.read(min(CHUNK, rem))
+        if not b:
+            raise EOFError("Unexpected EOF while reading binary payload")
+        chunks.append(b)
+        rem -= len(b)
+    return chunks
+
+while True:
+    raw = read_line()
+    if raw is None:
+        break
+    if not raw:
+        continue
+    try:
+        req = json.loads(raw)
+        op = req.get("op")
+        if op == "HOME":
+            reply({"ok": True, "path": os.path.expanduser("~")})
+        elif op == "LIST":
+            p = req.get("path") or os.path.expanduser("~")
+            hidden = bool(req.get("hidden", False))
+            entries = []
+            truncated = False
+            with os.scandir(p) as it:
+                for entry in it:
+                    name = entry.name
+                    if not hidden and name.startswith("."):
+                        continue
+                    if len(entries) >= 5000:
+                        truncated = True
+                        break
+                    is_link = entry.is_symlink()
+                    is_dir = False
+                    target_dir = False
+                    size = 0
+                    mtime = 0
+                    try:
+                        st = os.stat(entry.path)
+                        is_dir = pystat.S_ISDIR(st.st_mode)
+                        target_dir = is_dir
+                        size = 0 if is_dir else int(st.st_size)
+                        mtime = int(st.st_mtime * 1000)
+                    except OSError:
+                        try:
+                            lst = os.lstat(entry.path)
+                            mtime = int(lst.st_mtime * 1000)
+                        except OSError:
+                            pass
+                    entries.append({
+                        "name": name,
+                        "dir": is_dir,
+                        "size": size,
+                        "mtime": mtime,
+                        "link": is_link,
+                        "targetDir": target_dir
+                    })
+            reply({"ok": True, "path": os.path.abspath(p), "entries": entries, "truncated": truncated})
+        elif op == "STAT":
+            p = req["path"]
+            if not os.path.lexists(p):
+                reply({"ok": True, "exists": False})
+            else:
+                is_link = os.path.islink(p)
+                try:
+                    st = os.stat(p)
+                    is_dir = pystat.S_ISDIR(st.st_mode)
+                    reply({
+                        "ok": True,
+                        "exists": True,
+                        "dangling": False,
+                        "link": is_link,
+                        "dir": is_dir,
+                        "size": 0 if is_dir else int(st.st_size),
+                        "mtime": int(st.st_mtime * 1000),
+                        "mode": int(pystat.S_IMODE(st.st_mode))
+                    })
+                except OSError:
+                    reply({"ok": True, "exists": True, "dangling": True, "link": is_link, "dir": False, "size": 0, "mtime": 0, "mode": 0})
+        elif op == "WALK":
+            root = req["path"]
+            dirs = []
+            files = []
+            skipped_symlinks = 0
+            stack = [("", root)]
+            while stack:
+                rel_dir, abs_dir = stack.pop()
+                if rel_dir:
+                    dirs.append(rel_dir)
+                with os.scandir(abs_dir) as it:
+                    items = list(it)
+                for entry in items:
+                    if entry.is_symlink():
+                        skipped_symlinks += 1
+                        continue
+                    rel_child = entry.name if not rel_dir else f"{rel_dir}/{entry.name}"
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((rel_child, entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        st = entry.stat(follow_symlinks=False)
+                        files.append({
+                            "rel": rel_child,
+                            "size": int(st.st_size),
+                            "mtime": int(st.st_mtime * 1000),
+                            "mode": int(pystat.S_IMODE(st.st_mode))
+                        })
+            reply({"ok": True, "dirs": dirs, "files": files, "skippedSymlinks": skipped_symlinks})
+        elif op == "MKDIR":
+            os.makedirs(req["path"], exist_ok=True)
+            reply({"ok": True, "path": req["path"]})
+        elif op == "RENAME":
+            os.replace(req["from"], req["to"])
+            reply({"ok": True, "path": req["to"]})
+        elif op == "DELETE":
+            deleted = 0
+            for p in req.get("paths", []):
+                if os.path.islink(p) or os.path.isfile(p):
+                    os.unlink(p)
+                    deleted += 1
+                elif os.path.isdir(p):
+                    shutil.rmtree(p)
+                    deleted += 1
+            reply({"ok": True, "deleted": deleted})
+        elif op == "GET":
+            p = req["path"]
+            offset = int(req.get("offset", 0) or 0)
+            st = os.stat(p)
+            total_size = int(st.st_size)
+            if offset > total_size:
+                offset = 0
+            rem = total_size - offset
+            mtime = int(st.st_mtime * 1000)
+            mode = int(pystat.S_IMODE(st.st_mode))
+            reply({"ok": True, "size": rem, "mtime": mtime, "mode": mode})
+            h = hashlib.sha256() if offset == 0 else None
+            with open(p, "rb") as f:
+                if offset > 0:
+                    f.seek(offset)
+                left = rem
+                while left > 0:
+                    buf = f.read(min(CHUNK, left))
+                    if not buf:
+                        break
+                    if h is not None:
+                        h.update(buf)
+                    out.write(buf)
+                    left -= len(buf)
+                out.flush()
+            if offset == 0:
+                reply({"ok": True, "sha256": h.hexdigest()})
+        elif op == "PUT":
+            dest = req["path"]
+            part = req["partPath"]
+            offset = int(req.get("offset", 0) or 0)
+            size = int(req["size"])
+            mtime = req.get("mtime")
+            mode = req.get("mode")
+            verify_sha = bool(req.get("verifySha256", offset == 0))
+            parent_dir = os.path.dirname(dest)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
+            h = hashlib.sha256() if verify_sha else None
+            written = 0
+            open_mode = "ab" if offset > 0 else "wb"
+            try:
+                with open(part, open_mode) as f:
+                    rem = size
+                    while rem > 0:
+                        b = inp.read(min(CHUNK, rem))
+                        if not b:
+                            raise EOFError("Unexpected EOF during PUT")
+                        if h is not None:
+                            h.update(b)
+                        f.write(b)
+                        written += len(b)
+                        rem -= len(b)
+                    f.flush()
+                    os.fsync(f.fileno())
+                expected_sha = None
+                if verify_sha:
+                    trailer_raw = read_line()
+                    if trailer_raw is None:
+                        raise EOFError("Missing SHA-256 trailer")
+                    trailer = json.loads(trailer_raw)
+                    expected_sha = trailer.get("sha256")
+                    actual_sha = h.hexdigest()
+                    if expected_sha and actual_sha != expected_sha:
+                        try:
+                            os.unlink(part)
+                        except OSError:
+                            pass
+                        reply({"ok": False, "error": "SHA-256 mismatch"})
+                        continue
+                else:
+                    actual_sha = None
+                if written != size:
+                    reply({"ok": False, "error": "Incomplete write"})
+                    continue
+                if mode is not None and int(mode) > 0:
+                    try:
+                        os.chmod(part, int(mode))
+                    except OSError:
+                        pass
+                if mtime is not None and int(mtime) > 0:
+                    try:
+                        sec = float(mtime) / 1000.0
+                        os.utime(part, (sec, sec))
+                    except OSError:
+                        pass
+                os.replace(part, dest)
+                reply({"ok": True, "sha256": actual_sha})
+            except Exception as exc:
+                if offset == 0:
+                    try:
+                        os.unlink(part)
+                    except OSError:
+                        pass
+                reply({"ok": False, "error": str(exc)})
+        else:
+            reply({"ok": False, "error": f"Unknown op: {op}"})
+    except Exception as exc:
+        reply({"ok": False, "error": str(exc)})
+`.trim();
+
+const POSIX_SH_FALLBACK = `
+json_get() {
+  printf '%s' "$1" | awk -v k="$2" '
+    BEGIN { RS="\\""; FS=":" }
+    {
+      # lightweight parser via python-free awk index scan
+    }
+  ' >/dev/null 2>&1
+  printf '%s' "$1" | sed -n "s/.*\\"$2\\"[[:space:]]*:[[:space:]]*\\"\\([^\\"]*\\)\\".*/\\1/p"
+}
+json_num() {
+  printf '%s' "$1" | sed -n "s/.*\\"$2\\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p"
+}
+json_esc() {
+  printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'
+}
+file_stat() {
+  if stat -c '%s %Y %a' "$1" >/dev/null 2>&1; then
+    stat -c '%s %Y %a' "$1"
+  else
+    stat -f '%z %m %Lp' "$1"
+  fi
+}
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    printf ''
+  fi
+}
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  op=$(json_get "$line" "op")
+  case "$op" in
+    HOME)
+      printf '{"ok":true,"path":"%s"}\\n' "$(json_esc "$HOME")"
+      ;;
+    MKDIR)
+      p=$(json_get "$line" "path")
+      if mkdir -p "$p"; then
+        printf '{"ok":true,"path":"%s"}\\n' "$(json_esc "$p")"
+      else
+        printf '{"ok":false,"error":"mkdir failed"}\\n'
+      fi
+      ;;
+    RENAME)
+      f=$(json_get "$line" "from")
+      t=$(json_get "$line" "to")
+      if mv -f "$f" "$t"; then
+        printf '{"ok":true,"path":"%s"}\\n' "$(json_esc "$t")"
+      else
+        printf '{"ok":false,"error":"rename failed"}\\n'
+      fi
+      ;;
+    DELETE)
+      p=$(json_get "$line" "paths")
+      printf '{"ok":false,"error":"python3 required for batch DELETE on POSIX sh fallback"}\\n'
+      ;;
+    STAT)
+      p=$(json_get "$line" "path")
+      if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+        printf '{"ok":true,"exists":false}\\n'
+      elif [ -d "$p" ]; then
+        st=$(file_stat "$p" 2>/dev/null || echo "0 0 755")
+        mt=$(printf '%s' "$st" | awk '{print $2 * 1000}')
+        printf '{"ok":true,"exists":true,"dangling":false,"dir":true,"size":0,"mtime":%s,"mode":493}\\n' "$mt"
+      else
+        st=$(file_stat "$p" 2>/dev/null || echo "0 0 644")
+        sz=$(printf '%s' "$st" | awk '{print $1}')
+        mt=$(printf '%s' "$st" | awk '{print $2 * 1000}')
+        printf '{"ok":true,"exists":true,"dangling":false,"dir":false,"size":%s,"mtime":%s,"mode":420}\\n' "$sz" "$mt"
+      fi
+      ;;
+    LIST)
+      p=$(json_get "$line" "path")
+      [ -z "$p" ] && p="$HOME"
+      if [ ! -d "$p" ]; then
+        printf '{"ok":false,"error":"Not a directory"}\\n'
+      else
+        printf '{"ok":true,"path":"%s","entries":[' "$(json_esc "$p")"
+        first=1
+        for e in "$p"/* "$p"/.[!.]* "$p"/..?*; do
+          [ -e "$e" ] || [ -L "$e" ] || continue
+          nm=\${e##*/}
+          is_dir=false; is_link=false; tdir=false; sz=0; mt=0
+          [ -L "$e" ] && is_link=true
+          if [ -d "$e" ]; then is_dir=true; tdir=true; fi
+          st=$(file_stat "$e" 2>/dev/null || echo "0 0 644")
+          if [ "$is_dir" = "false" ]; then sz=$(printf '%s' "$st" | awk '{print $1}'); fi
+          mt=$(printf '%s' "$st" | awk '{print $2 * 1000}')
+          [ "$first" -eq 0 ] && printf ','
+          first=0
+          printf '{"name":"%s","dir":%s,"size":%s,"mtime":%s,"link":%s,"targetDir":%s}' "$(json_esc "$nm")" "$is_dir" "$sz" "$mt" "$is_link" "$tdir"
+        done
+        printf '],"truncated":false}\\n'
+      fi
+      ;;
+    GET)
+      p=$(json_get "$line" "path")
+      off=$(json_num "$line" "offset"); [ -z "$off" ] && off=0
+      st=$(file_stat "$p" 2>/dev/null)
+      if [ -z "$st" ]; then
+        printf '{"ok":false,"error":"stat failed"}\\n'
+      else
+        tot=$(printf '%s' "$st" | awk '{print $1}')
+        mt=$(printf '%s' "$st" | awk '{print $2 * 1000}')
+        rem=$((tot - off))
+        printf '{"ok":true,"size":%s,"mtime":%s,"mode":420}\\n' "$rem" "$mt"
+        if [ "$off" -eq 0 ]; then
+          cat "$p"
+          h=$(sha256_file "$p")
+          printf '{"ok":true,"sha256":"%s"}\\n' "$h"
+        else
+          tail -c +$((off + 1)) "$p"
+        fi
+      fi
+      ;;
+    PUT)
+      dest=$(json_get "$line" "path")
+      part=$(json_get "$line" "partPath")
+      off=$(json_num "$line" "offset"); [ -z "$off" ] && off=0
+      sz=$(json_num "$line" "size"); [ -z "$sz" ] && sz=0
+      mkdir -p "$(dirname "$dest")" 2>/dev/null || true
+      if [ "$off" -gt 0 ]; then
+        head -c "$sz" >> "$part"
+      else
+        head -c "$sz" > "$part"
+      fi
+      if printf '%s' "$line" | grep -q '"verifySha256":true'; then
+        IFS= read -r tr
+        exp=$(json_get "$tr" "sha256")
+        act=$(sha256_file "$part")
+        if [ -n "$exp" ] && [ -n "$act" ] && [ "$exp" != "$act" ]; then
+          rm -f "$part"
+          printf '{"ok":false,"error":"SHA-256 mismatch"}\\n'
+          continue
+        fi
+        mv -f "$part" "$dest"
+        printf '{"ok":true,"sha256":"%s"}\\n' "$act"
+      else
+        mv -f "$part" "$dest"
+        printf '{"ok":true,"sha256":null}\\n'
+      fi
+      ;;
+    *)
+      printf '{"ok":false,"error":"Unsupported op in POSIX sh fallback"}\\n'
+      ;;
+  esac
+done
+`.trim();
+
+export function buildRemoteBootstrapCommand() {
+  const pyB64 = Buffer.from(REMOTE_AGENT_PY, "utf8").toString("base64");
+  const shB64 = Buffer.from(POSIX_SH_FALLBACK, "utf8").toString("base64");
+  return `command -v python3 >/dev/null 2>&1 && exec python3 -u -c "import base64;exec(base64.b64decode('${pyB64}'))" || exec sh -c "eval \\"\\$(printf '%s' '${shB64}' | base64 -d)\\""`;
+}
+
+export class FramedChannel {
+  constructor(stdin, stdout, onClose) {
+    this.stdin = stdin;
+    this.stdout = stdout;
+    this.onClose = onClose;
+    this.chunks = [];
+    this.bufferedBytes = 0;
+    this.ended = false;
+    this.abortedErr = null;
+    this.waiter = null;
+    this._mutex = Promise.resolve();
+
+    this._onData = chunk => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) return;
+      this.chunks.push(buf);
+      this.bufferedBytes += buf.length;
+      this._wake();
+    };
+    this._onEnd = () => {
+      this.ended = true;
+      this._wake();
+      if (typeof this.onClose === "function") this.onClose();
+    };
+    this._onError = err => {
+      this.abort(err);
+    };
+
+    this.stdout.on("data", this._onData);
+    this.stdout.on("end", this._onEnd);
+    this.stdout.on("close", this._onEnd);
+    this.stdout.on("error", this._onError);
+    if (this.stdin && typeof this.stdin.on === "function") {
+      this.stdin.on("error", this._onError);
+    }
+  }
+
+  _wake() {
+    if (this.waiter) {
+      const fn = this.waiter;
+      this.waiter = null;
+      fn();
+    }
+  }
+
+  _waitMore() {
+    if (this.abortedErr) return Promise.reject(this.abortedErr);
+    if (this.ended) return Promise.reject(new Error("Remote channel closed unexpectedly"));
+    return new Promise((resolve, reject) => {
+      this.waiter = () => {
+        if (this.abortedErr) reject(this.abortedErr);
+        else resolve();
+      };
+    });
+  }
+
+  _consumeBytes(n) {
+    const out = [];
+    let rem = n;
+    while (rem > 0 && this.chunks.length > 0) {
+      const head = this.chunks[0];
+      if (head.length <= rem) {
+        out.push(head);
+        this.chunks.shift();
+        this.bufferedBytes -= head.length;
+        rem -= head.length;
+      } else {
+        out.push(head.subarray(0, rem));
+        this.chunks[0] = head.subarray(rem);
+        this.bufferedBytes -= rem;
+        rem = 0;
+      }
+    }
+    return out.length === 1 ? out[0] : Buffer.concat(out);
+  }
+
+  async _readLine() {
+    while (true) {
+      if (this.abortedErr) throw this.abortedErr;
+      let offsetBefore = 0;
+      for (let i = 0; i < this.chunks.length; i += 1) {
+        const idx = this.chunks[i].indexOf(0x0a);
+        if (idx >= 0) {
+          const totalToNewline = offsetBefore + idx;
+          const lineBuf = this._consumeBytes(totalToNewline);
+          this._consumeBytes(1); // consume 0x0a
+          const text = lineBuf.toString("utf8");
+          return text.endsWith("\r") ? text.slice(0, -1) : text;
+        }
+        offsetBefore += this.chunks[i].length;
+      }
+      if (this.ended) {
+        throw new Error("Remote channel closed before completing JSON line");
+      }
+      await this._waitMore();
+    }
+  }
+
+  async _readJsonLine() {
+    const line = await this._readLine();
+    return JSON.parse(line);
+  }
+
+  async _writeLine(obj) {
+    const payload = `${JSON.stringify(obj)}\n`;
+    await this._writeRaw(Buffer.from(payload, "utf8"));
+  }
+
+  async _writeRaw(buf) {
+    if (this.abortedErr) throw this.abortedErr;
+    const ok = this.stdin.write(buf);
+    if (!ok) {
+      await new Promise((resolve, reject) => {
+        const onDrain = () => {
+          cleanup();
+          resolve();
+        };
+        const onErr = err => {
+          cleanup();
+          reject(err);
+        };
+        const cleanup = () => {
+          this.stdin.off("drain", onDrain);
+          this.stdin.off("error", onErr);
+          this.stdin.off("close", onErr);
+        };
+        this.stdin.on("drain", onDrain);
+        this.stdin.on("error", onErr);
+        this.stdin.on("close", onErr);
+      });
+    }
+  }
+
+  _enqueueOp(fn) {
+    const run = this._mutex.then(fn, fn);
+    this._mutex = run.catch(() => {});
+    return run;
+  }
+
+  requestJson(payload) {
+    return this._enqueueOp(async () => {
+      if (this.abortedErr) throw this.abortedErr;
+      await this._writeLine(payload);
+      const res = await this._readJsonLine();
+      if (!res?.ok) {
+        throw new Error(res?.error || `Remote ${payload?.op || "request"} failed`);
+      }
+      return res;
+    });
+  }
+
+  streamGet(req, writableFactory, { onChunk } = {}) {
+    return this._enqueueOp(async () => {
+      if (this.abortedErr) throw this.abortedErr;
+      const offset = Number(req.offset || 0);
+      await this._writeLine({ op: "GET", path: req.path, offset });
+      const header = await this._readJsonLine();
+      if (!header?.ok) {
+        throw new Error(header?.error || "Remote GET failed");
+      }
+      const size = Number(header.size) || 0;
+      const writable = await writableFactory(header);
+      const hash = offset === 0 ? crypto.createHash("sha256") : null;
+      let remaining = size;
+
+      const writeToTarget = buf =>
+        new Promise((resolve, reject) => {
+          if (writable.destroyed) {
+            reject(new Error("Destination stream destroyed"));
+            return;
+          }
+          const ok = writable.write(buf);
+          if (ok) resolve();
+          else {
+            const onDrain = () => {
+              cleanup();
+              resolve();
+            };
+            const onErr = err => {
+              cleanup();
+              reject(err);
+            };
+            const cleanup = () => {
+              writable.off("drain", onDrain);
+              writable.off("error", onErr);
+            };
+            writable.on("drain", onDrain);
+            writable.on("error", onErr);
+          }
+        });
+
+      try {
+        while (remaining > 0) {
+          if (this.abortedErr) throw this.abortedErr;
+          if (this.bufferedBytes === 0) {
+            await this._waitMore();
+            continue;
+          }
+          const take = Math.min(remaining, this.bufferedBytes);
+          const chunk = this._consumeBytes(take);
+          if (hash) hash.update(chunk);
+          await writeToTarget(chunk);
+          if (typeof onChunk === "function") onChunk(chunk.length);
+          remaining -= chunk.length;
+        }
+        await new Promise((resolve, reject) => {
+          if (writable.writableFinished) {
+            resolve();
+            return;
+          }
+          const onFinish = () => {
+            cleanup();
+            resolve();
+          };
+          const onErr = err => {
+            cleanup();
+            reject(err);
+          };
+          const cleanup = () => {
+            writable.off("finish", onFinish);
+            writable.off("error", onErr);
+          };
+          writable.on("finish", onFinish);
+          writable.on("error", onErr);
+          writable.end();
+        });
+      } catch (err) {
+        if (typeof writable.destroy === "function") writable.destroy(err);
+        throw err;
+      }
+
+      let remoteSha = null;
+      if (offset === 0) {
+        const trailer = await this._readJsonLine();
+        if (!trailer?.ok) {
+          throw new Error(trailer?.error || "Remote GET trailer error");
+        }
+        remoteSha = trailer.sha256 || null;
+        const localSha = hash.digest("hex");
+        if (remoteSha && remoteSha !== localSha) {
+          throw new Error("SHA-256 mismatch on GET");
+        }
+      }
+      return {
+        size,
+        mtime: Number(header.mtime) || 0,
+        mode: Number(header.mode) || 0,
+        sha256: remoteSha || (hash ? hash.digest("hex") : null)
+      };
+    });
+  }
+
+  streamPut(req, readable, { computeSha256 = true, onChunk } = {}) {
+    return this._enqueueOp(async () => {
+      if (this.abortedErr) throw this.abortedErr;
+      const offset = Number(req.offset || 0);
+      const size = Number(req.size) || 0;
+      const verifySha256 = Boolean(computeSha256 && offset === 0);
+      await this._writeLine({
+        op: "PUT",
+        path: req.path,
+        partPath: req.partPath,
+        offset,
+        size,
+        mtime: req.mtime,
+        mode: req.mode,
+        verifySha256
+      });
+
+      const hash = verifySha256 ? crypto.createHash("sha256") : null;
+      let sent = 0;
+
+      for await (const rawChunk of readable) {
+        if (this.abortedErr) throw this.abortedErr;
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        if (chunk.length === 0) continue;
+        if (sent + chunk.length > size) {
+          throw new Error("Source stream exceeded declared PUT size");
+        }
+        if (hash) hash.update(chunk);
+        await this._writeRaw(chunk);
+        sent += chunk.length;
+        if (typeof onChunk === "function") onChunk(chunk.length);
+      }
+
+      if (sent !== size) {
+        throw new Error(`Unexpected EOF on PUT source (sent ${sent} of ${size})`);
+      }
+
+      if (verifySha256) {
+        const digest = req.overrideExpectedSha256 || hash.digest("hex");
+        await this._writeLine({ sha256: digest });
+      }
+
+      const res = await this._readJsonLine();
+      if (!res?.ok) {
+        throw new Error(res?.error || "Remote PUT failed");
+      }
+      return { ok: true, sha256: res.sha256 || null };
+    });
+  }
+
+  abort(err) {
+    if (this.abortedErr) return;
+    this.abortedErr = err instanceof Error ? err : new Error(String(err || "Channel aborted"));
+    this._wake();
+    try {
+      this.stdout.off("data", this._onData);
+      this.stdout.off("end", this._onEnd);
+      this.stdout.off("close", this._onEnd);
+      this.stdout.off("error", this._onError);
+    } catch {
+      // ignore
+    }
+  }
+}
