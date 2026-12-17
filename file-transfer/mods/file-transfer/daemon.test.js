@@ -1070,6 +1070,10 @@ test("TransferQueue action('retry') preserves .herdr-part resume offset on faile
 });
 
 test("POSIX_SH_FALLBACK executes HOME, MKDIR, PUT, GET, LIST, WALK, STAT, DELETE cleanly under sh (Review #5)", async t => {
+  if (process.platform === "win32") {
+    t.skip("POSIX_SH_FALLBACK targets POSIX remotes");
+    return;
+  }
   const shCheck = spawnSync("sh", ["-c", "echo ok"], { encoding: "utf8" });
   if (shCheck.status !== 0) {
     t.skip("POSIX sh not available");
