@@ -255,7 +255,17 @@ test("REMOTE_AGENT_PY handles real Python 3 binary framing, LIST/STAT/WALK, and 
   }
 });
 
-test("LocalTransport list() caps at 5000 entries, marks symlinks, and survives dangling symlinks", async () => {
+async function trySymlink(target, linkPath, type) {
+  try {
+    await fs.symlink(target, linkPath, type);
+    return true;
+  } catch (err) {
+    if (process.platform === "win32" && err?.code === "EPERM") return false;
+    throw err;
+  }
+}
+
+test("LocalTransport list() caps at 5000 entries, marks symlinks, and survives dangling symlinks", async t => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-local-list-"));
   const transport = new LocalTransport();
   try {
@@ -275,25 +285,33 @@ test("LocalTransport list() caps at 5000 entries, marks symlinks, and survives d
     await fs.mkdir(linkDir);
     await fs.mkdir(targetSub);
     await fs.writeFile(path.join(tmpDir, "real.bin"), Buffer.from("hello"));
-    await fs.symlink(targetSub, path.join(linkDir, "sub-link"));
-    await fs.symlink(path.join(tmpDir, "real.bin"), path.join(linkDir, "file-link"));
-    await fs.symlink(path.join(tmpDir, "does-not-exist"), path.join(linkDir, "dangling-link"));
+    const canSymlink = await trySymlink(
+      targetSub,
+      path.join(linkDir, "sub-link"),
+      process.platform === "win32" ? "dir" : undefined
+    );
+    if (canSymlink) {
+      await fs.symlink(path.join(tmpDir, "real.bin"), path.join(linkDir, "file-link"));
+      await fs.symlink(path.join(tmpDir, "does-not-exist"), path.join(linkDir, "dangling-link"));
 
-    const res = await transport.list(linkDir, true);
-    const subLink = res.entries.find(e => e.name === "sub-link");
-    const fileLink = res.entries.find(e => e.name === "file-link");
-    const dangling = res.entries.find(e => e.name === "dangling-link");
-    assert.equal(subLink.link, true);
-    assert.equal(subLink.targetDir, true);
-    assert.equal(fileLink.link, true);
-    assert.equal(fileLink.targetDir, false);
-    assert.equal(dangling.link, true);
+      const res = await transport.list(linkDir, true);
+      const subLink = res.entries.find(e => e.name === "sub-link");
+      const fileLink = res.entries.find(e => e.name === "file-link");
+      const dangling = res.entries.find(e => e.name === "dangling-link");
+      assert.equal(subLink.link, true);
+      assert.equal(subLink.targetDir, true);
+      assert.equal(fileLink.link, true);
+      assert.equal(fileLink.targetDir, false);
+      assert.equal(dangling.link, true);
+    } else {
+      t.diagnostic("Skipped symlink assertions: Windows EPERM without symlink privilege");
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("LocalTransport walk() skips symlinks while preserving empty dirs, Unicode, spaces, and quotes; stat() dereferences direct symlink", async () => {
+test("LocalTransport walk() skips symlinks while preserving empty dirs, Unicode, spaces, and quotes; stat() dereferences direct symlink", async t => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-ft-local-walk-"));
   const transport = new LocalTransport();
   try {
@@ -304,19 +322,24 @@ test("LocalTransport walk() skips symlinks while preserving empty dirs, Unicode,
     await fs.writeFile(path.join(src, "nested", "it's (1).txt"), "ok");
     const external = path.join(tmpDir, "external.bin");
     await fs.writeFile(external, Buffer.alloc(123, 7));
-    await fs.symlink(external, path.join(src, "skip-me-link"));
+    const canSymlink = await trySymlink(external, path.join(src, "skip-me-link"));
 
     const walkRes = await transport.walk(src);
-    assert.equal(walkRes.skippedSymlinks >= 1, true);
     assert.equal(walkRes.dirs.includes("empty-dir"), true);
     assert.equal(walkRes.files.some(f => f.rel === "tiếng-việt.bin"), true);
     assert.equal(walkRes.files.some(f => f.rel === "nested/it's (1).txt"), true);
-    assert.equal(walkRes.files.some(f => f.rel === "skip-me-link"), false);
 
-    const directStat = await transport.stat(path.join(src, "skip-me-link"));
-    assert.equal(directStat.exists, true);
-    assert.equal(directStat.dir, false);
-    assert.equal(directStat.size, 123);
+    if (canSymlink) {
+      assert.equal(walkRes.skippedSymlinks >= 1, true);
+      assert.equal(walkRes.files.some(f => f.rel === "skip-me-link"), false);
+
+      const directStat = await transport.stat(path.join(src, "skip-me-link"));
+      assert.equal(directStat.exists, true);
+      assert.equal(directStat.dir, false);
+      assert.equal(directStat.size, 123);
+    } else {
+      t.diagnostic("Skipped symlink assertions: Windows EPERM without symlink privilege");
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
