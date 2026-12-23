@@ -331,7 +331,7 @@ export async function startPreviewDaemon({
       if (session.closed || closed || session.pageGen !== expectedPageGen) return;
 
       const ext = normalizeFrameExt(frameEvent);
-      const nextSeq = ++session.seq;
+      const nextSeq = session.seq + 1;
       const fileName = `${session.sessionId}-f${nextSeq}.${ext}`;
       const fullPath = path.join(resolvedFramesDir, fileName);
 
@@ -368,25 +368,20 @@ export async function startPreviewDaemon({
         path.resolve(frameEvent.fullPath) !== path.resolve(fullPath)
       ) {
         await fsp.mkdir(resolvedFramesDir, { recursive: true });
-        await fsp.rename(frameEvent.fullPath, fullPath).catch(() => {});
-        wroteTarget = true;
+        try {
+          await fsp.rename(frameEvent.fullPath, fullPath);
+          wroteTarget = true;
+        } catch {
+          wroteTarget = false;
+        }
       }
 
-      if (session.closed || closed || session.pageGen !== expectedPageGen) {
+      if (!wroteTarget || session.closed || closed || session.pageGen !== expectedPageGen) {
         if (wroteTarget) {
           await fsp.unlink(fullPath).catch(() => {});
         }
         return;
       }
-
-      session.framePath = makeCacheRelPath(normalizedPrefix, fileName);
-      if (Number.isFinite(frameEvent?.width) && frameEvent.width > 0) {
-        session.width = Math.round(frameEvent.width);
-      }
-      if (Number.isFinite(frameEvent?.height) && frameEvent.height > 0) {
-        session.height = Math.round(frameEvent.height);
-      }
-      session.quality = frameEvent?.quality === "fast" ? "fast" : "lossless";
 
       try {
         const names = await fsp.readdir(resolvedFramesDir);
@@ -398,8 +393,23 @@ export async function startPreviewDaemon({
           toDelete.map((name) => fsp.unlink(path.join(resolvedFramesDir, name)).catch(() => {}))
         );
       } catch {
-        // framesDir may not exist if no file was written by fake controller
+        // framesDir may not exist if removed concurrently
       }
+
+      if (session.closed || closed || session.pageGen !== expectedPageGen) {
+        await fsp.unlink(fullPath).catch(() => {});
+        return;
+      }
+
+      session.seq = nextSeq;
+      session.framePath = makeCacheRelPath(normalizedPrefix, fileName);
+      if (Number.isFinite(frameEvent?.width) && frameEvent.width > 0) {
+        session.width = Math.round(frameEvent.width);
+      }
+      if (Number.isFinite(frameEvent?.height) && frameEvent.height > 0) {
+        session.height = Math.round(frameEvent.height);
+      }
+      session.quality = frameEvent?.quality === "fast" ? "fast" : "lossless";
 
       syncBlockedSummary(session);
       wakeWaiters(session);
@@ -471,6 +481,9 @@ export async function startPreviewDaemon({
   };
 
   const attachPageAndNavigate = async (session, targetRelPath) => {
+    if (session.closed || closed) {
+      throw makeHttpError(503, "Preview daemon is shutting down", "SHUTTING_DOWN");
+    }
     const pageGen = ++session.pageGen;
     const page = await browserController.createPageSession({
       sessionId: session.sessionId,
@@ -508,10 +521,9 @@ export async function startPreviewDaemon({
       return null;
     }
 
+    // Track pageSession so closeSessionInternal can tear it down, while keeping
+    // hibernated=true until navigate completes so failures roll back cleanly.
     session.pageSession = page;
-    session.hibernated = false;
-    session.paused = false;
-    session.lastUsedAt = Date.now();
     session.cursor = "default";
 
     const url = buildSessionUrl(session.origin, targetRelPath);
@@ -520,10 +532,31 @@ export async function startPreviewDaemon({
     try {
       meta = await page.navigate(url);
       await session.frameWriteChain;
+    } catch (err) {
+      if (session.pageGen === pageGen) {
+        session.pageSession = null;
+        session.hibernated = true;
+        session.paused = true;
+      }
+      await page.close().catch(() => {});
+      throw err;
     } finally {
       session.suppressMetaHistoryPush = false;
     }
 
+    if (session.closed || closed || session.pageGen !== pageGen) {
+      if (session.pageGen === pageGen) {
+        session.pageSession = null;
+        session.hibernated = true;
+        session.paused = true;
+      }
+      await page.close().catch(() => {});
+      return null;
+    }
+
+    session.hibernated = false;
+    session.paused = false;
+    session.lastUsedAt = Date.now();
     if (typeof meta?.title === "string") {
       session.title = meta.title;
     }
@@ -569,6 +602,9 @@ export async function startPreviewDaemon({
   };
 
   const handleOpenSession = async (body) => {
+    if (closed) {
+      throw makeHttpError(503, "Preview daemon is shutting down", "SHUTTING_DOWN");
+    }
     const root = typeof body.root === "string" ? body.root : "";
     const reqPath = typeof body.path === "string" ? body.path : "";
     if (!root) throw makeHttpError(400, "Missing root");
@@ -593,6 +629,9 @@ export async function startPreviewDaemon({
       wslDistro,
       ...(hcExecImpl ? { execImpl: hcExecImpl } : {})
     });
+    if (closed) {
+      throw makeHttpError(503, "Preview daemon is shutting down", "SHUTTING_DOWN");
+    }
     const { jailRoot, entryRelPath } = resolveEntryWithinJail({
       root,
       relPath: normReqPath.relPath,
@@ -615,9 +654,21 @@ export async function startPreviewDaemon({
       ...(hcExecImpl ? { hcExecImpl } : {})
     });
     const { origin } = await assetServer.start();
+    if (closed) {
+      await assetServer.close().catch(() => {});
+      throw makeHttpError(503, "Preview daemon is shutting down", "SHUTTING_DOWN");
+    }
 
     return withLifecycleLock(async () => {
+      if (closed) {
+        await assetServer.close().catch(() => {});
+        throw makeHttpError(503, "Preview daemon is shutting down", "SHUTTING_DOWN");
+      }
       await ensureCapacityFor(null);
+      if (closed) {
+        await assetServer.close().catch(() => {});
+        throw makeHttpError(503, "Preview daemon is shutting down", "SHUTTING_DOWN");
+      }
       const sessionId = `s${++sessionSeq}`;
       const session = {
         sessionId,
@@ -632,8 +683,8 @@ export async function startPreviewDaemon({
         assetServer,
         pageSession: null,
         pageGen: 0,
-        hibernated: false,
-        paused: false,
+        hibernated: true,
+        paused: true,
         closed: false,
         width,
         height,
@@ -673,7 +724,10 @@ export async function startPreviewDaemon({
 
       sessions.set(sessionId, session);
       try {
-        await attachPageAndNavigate(session, entryRelPath);
+        const attached = await attachPageAndNavigate(session, entryRelPath);
+        if (!attached) {
+          throw makeHttpError(503, "Preview daemon is shutting down", "SHUTTING_DOWN");
+        }
       } catch (err) {
         await closeSessionInternal(session);
         if (/no local chromium-based browser/i.test(String(err?.message || ""))) {
@@ -702,7 +756,6 @@ export async function startPreviewDaemon({
   };
 
   const handleNextFrame = async (session, urlObj, res) => {
-    session.lastUsedAt = Date.now();
     const afterRaw = Number(urlObj.searchParams.get("after") ?? 0);
     const after = Number.isFinite(afterRaw) ? afterRaw : 0;
     const timeoutRaw = Number(urlObj.searchParams.get("timeout") ?? DEFAULT_NEXT_FRAME_TIMEOUT_MS);
@@ -711,6 +764,9 @@ export async function startPreviewDaemon({
       : DEFAULT_NEXT_FRAME_TIMEOUT_MS;
 
     const drainExtras = () => {
+      if (session.hibernated) {
+        return { externalClickUrl: undefined, markdownPath: undefined, hadMeta: false };
+      }
       const externalClickUrl = session.pendingExternalClicks.shift();
       const markdownPath = session.pendingMarkdownLinks.shift();
       const hadMeta = session.metaDirty;
@@ -724,7 +780,11 @@ export async function startPreviewDaemon({
       session.pendingMarkdownLinks.length > 0 ||
       session.metaDirty;
 
-    if (session.hibernated || session.closed || hasPendingEvent() || timeoutMs === 0) {
+    if (session.hibernated || session.closed) {
+      return buildFramePayload(session, false);
+    }
+
+    if (hasPendingEvent() || timeoutMs === 0) {
       const { externalClickUrl, markdownPath, hadMeta } = drainExtras();
       const changed = !session.hibernated && (session.seq > after || hadMeta || Boolean(externalClickUrl) || Boolean(markdownPath));
       return buildFramePayload(session, changed, { externalClickUrl, markdownPath });
@@ -769,9 +829,11 @@ export async function startPreviewDaemon({
       res.removeListener("close", onResClose);
     }
 
-    session.lastUsedAt = Date.now();
+    if (session.hibernated || session.closed || clientDisconnected) {
+      return buildFramePayload(session, false);
+    }
     const { externalClickUrl, markdownPath, hadMeta } = drainExtras();
-    const changed = !session.hibernated && (session.seq > after || hadMeta || Boolean(externalClickUrl) || Boolean(markdownPath));
+    const changed = session.seq > after || hadMeta || Boolean(externalClickUrl) || Boolean(markdownPath);
     return buildFramePayload(session, changed, { externalClickUrl, markdownPath });
   };
 
@@ -800,9 +862,8 @@ export async function startPreviewDaemon({
         return;
       }
 
-      lastControlActivityAt = Date.now();
-
       if (method === "POST" && pathname === "/session/open") {
+        lastControlActivityAt = Date.now();
         const body = await readJsonBody(req);
         const result = await handleOpenSession(body);
         writeJson(res, 200, result);
@@ -810,6 +871,7 @@ export async function startPreviewDaemon({
       }
 
       if (method === "POST" && pathname === "/media/fetch") {
+        lastControlActivityAt = Date.now();
         const body = await readJsonBody(req);
         const result = await fetchMediaToDisk({
           root: body.root,
@@ -825,6 +887,7 @@ export async function startPreviewDaemon({
       }
 
       if (method === "POST" && pathname === "/shutdown") {
+        lastControlActivityAt = Date.now();
         await readJsonBody(req);
         writeJson(res, 200, { ok: true });
         setImmediate(() => {
@@ -844,6 +907,7 @@ export async function startPreviewDaemon({
         const action = match[2];
 
         if (method === "POST" && action === "close") {
+          lastControlActivityAt = Date.now();
           await readJsonBody(req);
           await withLifecycleLock(async () => {
             const session = sessions.get(sessionId);
@@ -855,9 +919,25 @@ export async function startPreviewDaemon({
           return;
         }
 
-        const session = getSessionOrThrow(sessionId);
+        const KNOWN_POST_ACTIONS = new Set([
+          "resize",
+          "mouse",
+          "wheel",
+          "key",
+          "copy",
+          "zoom",
+          "theme",
+          "policy",
+          "navigate",
+          "reload",
+          "pause",
+          "resume",
+          "stat",
+          "mark-external-browser"
+        ]);
 
         if (method === "GET" && action === "next-frame") {
+          const session = getSessionOrThrow(sessionId);
           const payload = await handleNextFrame(session, urlObj, res);
           if (!res.destroyed) {
             writeJson(res, 200, payload);
@@ -865,8 +945,17 @@ export async function startPreviewDaemon({
           return;
         }
 
-        session.lastUsedAt = Date.now();
-        const body = method === "POST" ? await readJsonBody(req) : {};
+        if (method !== "POST" || !KNOWN_POST_ACTIONS.has(action)) {
+          writeJson(res, 404, { error: `Unknown route: ${method} ${pathname}` });
+          return;
+        }
+
+        const session = getSessionOrThrow(sessionId);
+        lastControlActivityAt = Date.now();
+        if (action !== "pause") {
+          session.lastUsedAt = Date.now();
+        }
+        const body = await readJsonBody(req);
 
         if (method === "POST" && action === "resize") {
           if (Number.isFinite(body.width) && body.width > 0) {

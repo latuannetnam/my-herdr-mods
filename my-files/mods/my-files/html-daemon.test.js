@@ -6,6 +6,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { execFile } from "node:child_process";
 
@@ -1608,38 +1609,44 @@ describe("SessionAssetServer (remote POSIX hc proxy)", () => {
     assert.equal(ok.body.equals(validBody), true);
 
     // Pure-POSIX fallback must fail with ERR:IO instead of exit 0 empty body when base64 fails
-    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-posix-b64fail-"));
-    const rootDir = path.join(baseDir, "repo");
-    const posixBin = path.join(baseDir, "posix-bin");
-    fs.mkdirSync(rootDir, { recursive: true });
-    fs.mkdirSync(posixBin, { recursive: true });
-    fs.writeFileSync(path.join(rootDir, "sample.txt"), "non-empty");
-    for (const tool of ["sh", "ls", "wc", "tr", "stat", "readlink", "cat"]) {
-      for (const dir of (process.env.PATH || "/usr/bin:/bin").split(":")) {
-        const cand = path.join(dir, tool);
-        if (fs.existsSync(cand) && !fs.existsSync(path.join(posixBin, tool))) {
-          fs.symlinkSync(cand, path.join(posixBin, tool));
-          break;
+    if (process.platform !== "win32") {
+      const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-posix-b64fail-"));
+      const rootDir = path.join(baseDir, "repo");
+      const posixBin = path.join(baseDir, "posix-bin");
+      fs.mkdirSync(rootDir, { recursive: true });
+      fs.mkdirSync(posixBin, { recursive: true });
+      fs.writeFileSync(path.join(rootDir, "sample.txt"), "non-empty");
+      for (const tool of ["sh", "ls", "wc", "tr", "stat", "readlink", "cat"]) {
+        for (const dir of (process.env.PATH || "/usr/bin:/bin").split(":")) {
+          const cand = path.join(dir, tool);
+          if (fs.existsSync(cand) && !fs.existsSync(path.join(posixBin, tool))) {
+            fs.symlinkSync(cand, path.join(posixBin, tool));
+            break;
+          }
         }
       }
-    }
-    const failingB64 = path.join(posixBin, "base64");
-    fs.writeFileSync(failingB64, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    try {
-      const res = await runLocalSh(
-        buildRemoteReadScript(),
-        [rootDir, "sample.txt"],
-        { ...process.env, PATH: posixBin }
-      );
-      assert.notEqual(res.code, 0, "base64 failure must not exit 0");
-      assert.match(res.stderr, /ERR:IO/);
-      assert.equal(res.stdout, "");
-    } finally {
-      fs.rmSync(baseDir, { recursive: true, force: true });
+      const failingB64 = path.join(posixBin, "base64");
+      fs.writeFileSync(failingB64, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      try {
+        const res = await runLocalSh(
+          buildRemoteReadScript(),
+          [rootDir, "sample.txt"],
+          { ...process.env, PATH: posixBin }
+        );
+        assert.notEqual(res.code, 0, "base64 failure must not exit 0");
+        assert.match(res.stderr, /ERR:IO/);
+        assert.equal(res.stdout, "");
+      } finally {
+        fs.rmSync(baseDir, { recursive: true, force: true });
+      }
     }
   });
 
   it("executes POSIX read and stat scripts directly via sh (with python3 and pure-POSIX fallback)", async (t) => {
+    if (process.platform === "win32") {
+      t.skip("POSIX sh test");
+      return;
+    }
     const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-posix-sh-"));
     const rootDir = path.join(baseDir, "repo");
     const subDir = path.join(rootDir, "docs", "báo cáo '2026'");
@@ -2335,7 +2342,7 @@ describe("html-preview-daemon", () => {
 
     // Verify CLI --ensure spawns detached daemon, writes 0600 lockfile, and reuses on second call.
     const cliLock = path.join(tmpDir, "cli-daemon.json");
-    const scriptPath = path.join(process.cwd(), "my-files", "mods", "my-files", "html-preview-daemon.mjs");
+    const scriptPath = fileURLToPath(new URL("./html-preview-daemon.mjs", import.meta.url));
     const runEnsure = () =>
       new Promise((resolve, reject) => {
         execFile(process.execPath, [scriptPath, "--ensure", cliLock], { timeout: 10_000 }, (err, stdout, stderr) => {
@@ -2481,6 +2488,263 @@ describe("html-preview-daemon", () => {
       await daemon.close();
       const leftover = fs.existsSync(framesDir) ? fs.readdirSync(framesDir) : [];
       assert.deepEqual(leftover, []);
+    } finally {
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("never exposes new seq with stale framePath while frame write is in flight", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-seq-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "index.html"), "<h1>Seq</h1>");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: fakeBrowser,
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    const origRename = fs.promises.rename;
+    let releaseRename = null;
+    let renameEntered = null;
+    let gateActive = false;
+
+    try {
+      const opened = await client.openSession({
+        root: rootDir,
+        path: "index.html",
+        width: 400,
+        height: 300,
+        dpr: 1
+      });
+      assert.equal(opened.seq, 1);
+      assert.equal(opened.framePath, "data/my-files-preview/s1-f1.png");
+
+      const renameEnteredPromise = new Promise((resolve) => {
+        renameEntered = resolve;
+      });
+      const releasePromise = new Promise((resolve) => {
+        releaseRename = resolve;
+      });
+
+      gateActive = true;
+      fs.promises.rename = async (src, dst) => {
+        if (gateActive && typeof dst === "string" && dst.endsWith("s1-f2.png")) {
+          renameEntered();
+          await releasePromise;
+        }
+        return origRename.call(fs.promises, src, dst);
+      };
+
+      const page = fakeBrowser.created[0];
+      page.emitFrame({ data: makeTestPng(400, 300), ext: "png", quality: "lossless" });
+      await renameEnteredPromise;
+
+      // Wake next-frame via metadata change while s1-f2.png rename is still blocked.
+      page.opts?.onMeta?.({ title: "Mid-write title" });
+      const midPoll = await client.nextFrame("s1", { after: 1, timeout: 0 });
+      assert.equal(midPoll.seq, 1, "seq must not increment before rename completes");
+      assert.equal(midPoll.framePath, "data/my-files-preview/s1-f1.png");
+
+      const pendingFrame = client.nextFrame("s1", { after: 1, timeout: 2000 });
+      releaseRename();
+      const committed = await pendingFrame;
+      assert.equal(committed.changed, true);
+      assert.equal(committed.seq, 2);
+      assert.equal(committed.framePath, "data/my-files-preview/s1-f2.png");
+      assert.equal(fs.existsSync(path.join(framesDir, "s1-f2.png")), true);
+    } finally {
+      gateActive = false;
+      releaseRename?.();
+      fs.promises.rename = origRename;
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts in-flight /session/open cleanly when daemon.close() races shutdown", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-shutdown-race-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "index.html"), "<h1>Race</h1>");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+
+    let jailStarted;
+    let releaseJail;
+    const jailStartedPromise = new Promise((resolve) => {
+      jailStarted = resolve;
+    });
+    const jailGate = new Promise((resolve) => {
+      releaseJail = resolve;
+    });
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: fakeBrowser,
+      idleTimeoutMs: 60_000,
+      hcExecImpl: async () => {
+        jailStarted();
+        await jailGate;
+        return { code: 0, stdout: rootDir, stderr: "" };
+      }
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const openPromise = client.openSession({
+        root: rootDir,
+        path: "index.html",
+        width: 400,
+        height: 300,
+        dpr: 1
+      });
+      await jailStartedPromise;
+
+      const closePromise = daemon.close();
+      releaseJail();
+
+      await assert.rejects(() => openPromise, (err) => err instanceof Error && (err.status === 503 || /shutting down|fetch failed/i.test(err.message)));
+      await closePromise;
+      assert.equal(fakeBrowser.created.length, 0, "must not launch a CDP page after shutdown started");
+    } finally {
+      releaseJail?.();
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back hibernated state if page.navigate fails during resume", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-rollback-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "p1.html"), "<h1>P1</h1>");
+    fs.writeFileSync(path.join(rootDir, "p2.html"), "<h1>P2</h1>");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const baseFake = createFakeBrowserController();
+    let failNextNavigate = false;
+
+    const flakyBrowser = {
+      created: baseFake.created,
+      closed: baseFake.closed,
+      async createPageSession(opts) {
+        const page = await baseFake.createPageSession(opts);
+        const origNav = page.navigate.bind(page);
+        page.navigate = async (url) => {
+          if (failNextNavigate) {
+            failNextNavigate = false;
+            throw new Error("Simulated navigation failure");
+          }
+          return origNav(url);
+        };
+        return page;
+      },
+      closeAll: () => baseFake.closeAll()
+    };
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      maxActiveSessions: 1,
+      browserController: flakyBrowser,
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      await client.openSession({ root: rootDir, path: "p1.html", width: 320, height: 240, dpr: 1 });
+      await client.openSession({ root: rootDir, path: "p2.html", width: 320, height: 240, dpr: 1 });
+
+      // s1 is hibernated; force navigate failure during resume.
+      failNextNavigate = true;
+      await assert.rejects(() => client.resume("s1"), /Simulated navigation failure/);
+
+      const failedPage = flakyBrowser.created[2];
+      assert.equal(failedPage.closed, true, "failed revived page must be closed");
+
+      const pollAfterFail = await client.nextFrame("s1", { after: 0, timeout: 1000 });
+      assert.equal(pollAfterFail.hibernated, true, "s1 must remain hibernated after failed resume");
+
+      // Subsequent resume succeeds cleanly.
+      const recovered = await client.resume("s1");
+      assert.equal(recovered.ok, true);
+      assert.equal(recovered.currentPath, "p1.html");
+    } finally {
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves queued extras while hibernated and ignores passive polls and 404s for idle expiry", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-poll-idle-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "p1.html"), "<h1>P1</h1>");
+    fs.writeFileSync(path.join(rootDir, "p2.html"), "<h1>P2</h1>");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      maxActiveSessions: 1,
+      browserController: fakeBrowser,
+      idleTimeoutMs: 220,
+      browserGraceMs: 220
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const s1 = await client.openSession({ root: rootDir, path: "p1.html", width: 320, height: 240, dpr: 1 });
+      // Queue external click on s1, then hibernate s1 by opening s2.
+      fakeBrowser.created[0].emitExternalClick("https://example.org/queued");
+      await client.openSession({ root: rootDir, path: "p2.html", width: 320, height: 240, dpr: 1 });
+
+      // Polling hibernated s1 must report hibernated:true without dropping queued externalClickUrl.
+      const hibPoll = await client.nextFrame(s1.sessionId, { after: s1.seq, timeout: 100 });
+      assert.equal(hibPoll.hibernated, true);
+      assert.equal(hibPoll.externalClickUrl, undefined);
+
+      const resumed = await client.resume(s1.sessionId);
+      assert.equal(resumed.ok, true);
+      const afterResumePoll = await client.nextFrame(s1.sessionId, { after: resumed.seq, timeout: 500 });
+      assert.equal(afterResumePoll.externalClickUrl, "https://example.org/queued");
+
+      // Repeated passive next-frame polls + 404 hits must NOT keep s1 alive past idleTimeoutMs.
+      let expiredEarly = false;
+      for (let i = 0; i < 4; i++) {
+        await client.nextFrame(s1.sessionId, { after: afterResumePoll.seq, timeout: 20 }).catch((err) => {
+          if (err?.status === 404) {
+            expiredEarly = true;
+            return null;
+          }
+          throw err;
+        });
+        const nf = await fetch(`http://127.0.0.1:${daemon.port}/does-not-exist`, {
+          headers: { Authorization: `Bearer ${daemon.token}` }
+        });
+        assert.equal(nf.status, 404);
+        if (expiredEarly) break;
+        await new Promise((r) => setTimeout(r, 75));
+      }
+
+      const gone = expiredEarly ? { status: 404 } : await client.stat(s1.sessionId).catch((err) => err);
+      assert.equal(gone?.status, 404, "passive polls and 404s must not extend idle expiry");
     } finally {
       await daemon.close().catch(() => {});
       fs.rmSync(tmpDir, { recursive: true, force: true });

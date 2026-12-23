@@ -105,7 +105,7 @@ export function isInsideRoot(
   platform = process.platform,
   { caseInsensitive = platform === "win32" } = {}
 ) {
-  const pathMod = platform === "win32" ? path.win32 : path;
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
   if (!caseInsensitive && platform === "win32") {
     let resolvedRoot = path.win32.resolve(realRoot).replace(/[\\/]+$/, "");
     if (/^[a-zA-Z]:$/.test(resolvedRoot)) resolvedRoot += "\\";
@@ -618,7 +618,7 @@ export class SessionAssetServer {
     platform = process.platform,
     { caseInsensitive = platform === "win32" } = {}
   ) {
-    const pathMod = platform === "win32" ? path.win32 : path;
+    const pathMod = platform === "win32" ? path.win32 : path.posix;
     let realRoot;
     try {
       realRoot = await fs.realpath(fsRoot);
