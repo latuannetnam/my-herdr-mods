@@ -1013,8 +1013,18 @@ test("CLI --ensure starts detached daemon once and reuses same pid and port on s
       } catch {
         // already shut down
       }
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(info1.pid, 0);
+        } catch (err) {
+          if (err?.code === "ESRCH") break;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 25));
+      }
     }
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

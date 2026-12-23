@@ -29,3 +29,4 @@ jobs:
           file-transfer/mods/file-transfer/helpers.test.js
           file-transfer/mods/file-transfer/daemon.test.js
           my-files/mods/my-files/helpers.test.js
+          my-files/mods/my-files/html-daemon.test.js

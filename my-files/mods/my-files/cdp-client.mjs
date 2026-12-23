@@ -144,7 +144,11 @@ export function findBrowserBinary(
   return null;
 }
 
-export function buildBrowserArgs({ userDataDir, platform = process.platform } = {}) {
+export function buildBrowserArgs({
+  userDataDir,
+  platform = process.platform,
+  env = process.env
+} = {}) {
   const args = [
     "--headless=new",
     "--remote-debugging-port=0",
@@ -160,6 +164,9 @@ export function buildBrowserArgs({ userDataDir, platform = process.platform } = 
   ];
   if (platform === "linux") {
     args.push("--disable-gpu-sandbox");
+    if (env?.CI || env?.HERDR_HTML_NO_SANDBOX === "1") {
+      args.push("--no-sandbox");
+    }
   }
   if (typeof userDataDir === "string" && userDataDir.trim()) {
     args.push(`--user-data-dir=${userDataDir}`);
@@ -1901,7 +1908,7 @@ export class BrowserController {
     const userDataDir = await fs.promises.mkdtemp(
       path.join(os.tmpdir(), "herdr-my-files-chrome-")
     );
-    const args = buildBrowserArgs({ userDataDir, platform: this._platform });
+    const args = buildBrowserArgs({ userDataDir, platform: this._platform, env: this._env });
 
     let proc = null;
     let conn = null;

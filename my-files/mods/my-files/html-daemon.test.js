@@ -201,7 +201,7 @@ describe("findBrowserBinary", () => {
 describe("buildBrowserArgs", () => {
   it("includes required headless, sRGB, remote debugging port, and user-data-dir flags", () => {
     const tempDir = path.join(os.tmpdir(), "herdr-cdp-args-test");
-    const args = buildBrowserArgs({ userDataDir: tempDir, platform: "linux" });
+    const args = buildBrowserArgs({ userDataDir: tempDir, platform: "linux", env: {} });
     assert.ok(args.includes("--headless=new"));
     assert.ok(args.includes("--remote-debugging-port=0"));
     assert.ok(args.includes("--force-color-profile=srgb"));
@@ -210,7 +210,12 @@ describe("buildBrowserArgs", () => {
     assert.ok(args.includes("--no-default-browser-check"));
     assert.ok(args.includes("--disable-background-timer-throttling"));
     assert.ok(args.includes("--disable-renderer-backgrounding"));
+    assert.ok(args.includes("--disable-gpu-sandbox"));
+    assert.equal(args.includes("--no-sandbox"), false);
     assert.ok(args.includes(`--user-data-dir=${tempDir}`));
+
+    const ciArgs = buildBrowserArgs({ userDataDir: tempDir, platform: "linux", env: { CI: "true" } });
+    assert.ok(ciArgs.includes("--no-sandbox"));
   });
 });
 
@@ -1500,7 +1505,13 @@ describe("SessionAssetServer (local jail & CSP)", () => {
     fs.writeFileSync(path.join(rootDir, "docs", "learning", "factory.html"), "<h1>Factory</h1>");
     fs.writeFileSync(path.join(rootDir, "style.css"), "body { color: #111; }");
     fs.writeFileSync(outsideSecret, "TOP-SECRET");
-    fs.symlinkSync(outsideSecret, path.join(rootDir, "escape.txt"));
+    let createdSymlink = false;
+    try {
+      fs.symlinkSync(outsideSecret, path.join(rootDir, "escape.txt"));
+      createdSymlink = true;
+    } catch (err) {
+      if (!(process.platform === "win32" && err?.code === "EPERM")) throw err;
+    }
 
     const server = new SessionAssetServer({ root: rootDir, allowExternal: false });
     try {
@@ -1525,12 +1536,13 @@ describe("SessionAssetServer (local jail & CSP)", () => {
       assert.equal(htmlOnline.headers["content-security-policy"], undefined);
 
       // Single-encoded traversal, double-encoded traversal, symlink escape
-      for (const badPath of [
+      const badPaths = [
         "/%2e%2e%2fsecret.txt",
         "/%252e%252e%252fsecret.txt",
-        "/../secret.txt",
-        "/escape.txt"
-      ]) {
+        "/../secret.txt"
+      ];
+      if (createdSymlink) badPaths.push("/escape.txt");
+      for (const badPath of badPaths) {
         const res = await sendRawHttpGet(port, badPath);
         assert.equal(res.status, 403, `Expected 403 for ${badPath}, got ${res.status}`);
         assert.equal(res.body.toString("utf8").includes("TOP-SECRET"), false);
@@ -2725,8 +2737,9 @@ describe("html-preview-daemon", () => {
         });
       });
 
+    let info1 = null;
     try {
-      const info1 = await runEnsure();
+      info1 = await runEnsure();
       assert.equal(info1.version, DAEMON_VERSION);
       assert.ok(info1.pid > 0 && info1.port > 0 && info1.token);
 
@@ -2744,9 +2757,25 @@ describe("html-preview-daemon", () => {
       assert.equal(h.ok, true);
       assert.equal(h.version, DAEMON_VERSION);
       assert.deepEqual(await cliClient.shutdown(true), { ok: true });
-      await new Promise((r) => setTimeout(r, 150));
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (info1?.pid) {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(info1.pid, 0);
+          } catch (err) {
+            if (err?.code === "ESRCH") break;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        try {
+          process.kill(info1.pid);
+        } catch {
+          // already shut down
+        }
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
