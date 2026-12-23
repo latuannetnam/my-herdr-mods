@@ -34,6 +34,13 @@ import {
   ensurePreviewDaemon
 } from "./html-preview-daemon.mjs";
 import { createHtmlPreviewClient } from "./html-client.js";
+import {
+  MERMAID_VERSION,
+  MERMAID_SHA256,
+  MERMAID_URLS,
+  resolveMermaidBundlePath,
+  createMermaidBundleLoader
+} from "./mermaid-bundle.mjs";
 
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -3290,6 +3297,422 @@ describe("html-preview-daemon", () => {
     } finally {
       unblockFirst?.();
       await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("mermaid-bundle", () => {
+  function sha256Hex(buf) {
+    return crypto.createHash("sha256").update(buf).digest("hex");
+  }
+
+  function makeChunkedResponse(chunks, { status = 200, headers = {} } = {}) {
+    let idx = 0;
+    let cancelled = false;
+    const headerMap = new Map(
+      Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)])
+    );
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      url: "https://cdn-primary.example/mermaid.min.js",
+      headers: {
+        get(name) {
+          return headerMap.get(String(name).toLowerCase()) ?? null;
+        }
+      },
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (cancelled || idx >= chunks.length) {
+                return { done: true, value: undefined };
+              }
+              const value = chunks[idx++];
+              return { done: false, value };
+            },
+            async cancel() {
+              cancelled = true;
+            },
+            releaseLock() {}
+          };
+        },
+        async cancel() {
+          cancelled = true;
+        }
+      },
+      get cancelled() {
+        return cancelled;
+      }
+    };
+  }
+
+  it("exports pinned Mermaid constants and resolves the vendor bundle path", () => {
+    assert.equal(MERMAID_VERSION, "13.0.0");
+    assert.equal(
+      MERMAID_SHA256,
+      "bf855332d909c8a5ec994c173e012110dea009ff1fc5d562cd736a76d4971bc5"
+    );
+    assert.deepEqual(MERMAID_URLS, [
+      "https://cdn.jsdelivr.net/npm/mermaid@13.0.0/dist/mermaid.min.js",
+      "https://unpkg.com/mermaid@13.0.0/dist/mermaid.min.js"
+    ]);
+    const framesDir = path.join(os.tmpdir(), "demo-frames");
+    assert.equal(
+      resolveMermaidBundlePath(framesDir),
+      path.join(framesDir, "vendor", "mermaid-13.0.0.min.js")
+    );
+  });
+
+  it("loads HERDR_MERMAID_JS directly bypassing pinned SHA-256 and without calling fetch", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mermaid-env-"));
+    try {
+      const framesDir = path.join(tmpDir, "frames");
+      const overridePath = path.join(tmpDir, "custom-mermaid.js");
+      const payload = Buffer.from("/* custom local mermaid */\nwindow.mermaid = {};\n");
+      fs.writeFileSync(overridePath, payload);
+
+      let fetchCalls = 0;
+      const loader = createMermaidBundleLoader({
+        framesDir,
+        env: { HERDR_MERMAID_JS: `  ${overridePath}  ` },
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          throw new Error("should not fetch");
+        }
+      });
+
+      assert.equal(loader.getCachedBuffer(), null);
+      const result = await loader.ensureBundle();
+      assert.equal(result.source, "env");
+      assert.equal(result.path, overridePath);
+      assert.deepEqual(result.buffer, payload);
+      assert.deepEqual(loader.getCachedBuffer(), payload);
+      assert.equal(fetchCalls, 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails fast with MERMAID_UNAVAILABLE when HERDR_MERMAID_JS is missing, a directory, empty, or oversized", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mermaid-env-bad-"));
+    try {
+      const framesDir = path.join(tmpDir, "frames");
+      const validCachedPayload = Buffer.from("/* valid cached bundle */");
+      const cachePath = resolveMermaidBundlePath(framesDir);
+      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+      fs.writeFileSync(cachePath, validCachedPayload);
+
+      const dirPath = path.join(tmpDir, "a-dir");
+      fs.mkdirSync(dirPath);
+      const emptyPath = path.join(tmpDir, "empty.js");
+      fs.writeFileSync(emptyPath, "");
+      const bigPath = path.join(tmpDir, "big.js");
+      fs.writeFileSync(bigPath, Buffer.alloc(64, 0x41));
+      const missingPath = path.join(tmpDir, "does-not-exist.js");
+
+      let fetchCalls = 0;
+      const fetchImpl = async () => {
+        fetchCalls += 1;
+        return new Response(validCachedPayload, { status: 200 });
+      };
+
+      for (const badPath of [missingPath, dirPath, emptyPath, bigPath]) {
+        const loader = createMermaidBundleLoader({
+          framesDir,
+          env: { HERDR_MERMAID_JS: badPath },
+          sha256: sha256Hex(validCachedPayload),
+          urls: ["https://cdn-primary.example/mermaid.min.js"],
+          maxBytes: 32,
+          fetchImpl
+        });
+
+        await assert.rejects(
+          () => loader.ensureBundle(),
+          (err) => err instanceof Error && err.code === "MERMAID_UNAVAILABLE" && /HERDR_MERMAID_JS/.test(err.message)
+        );
+      }
+
+      assert.equal(fetchCalls, 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns valid cached bundle matching SHA-256 without calling fetch", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mermaid-cache-"));
+    try {
+      const framesDir = path.join(tmpDir, "frames");
+      const cachePath = resolveMermaidBundlePath(framesDir);
+      const payload = Buffer.from("/* cached mermaid */");
+      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+      fs.writeFileSync(cachePath, payload);
+
+      let fetchCalls = 0;
+      const loader = createMermaidBundleLoader({
+        framesDir,
+        env: {},
+        sha256: sha256Hex(payload).toUpperCase(),
+        urls: ["https://cdn-primary.example/mermaid.min.js"],
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          throw new Error("should not fetch");
+        }
+      });
+
+      const result = await loader.ensureBundle();
+      assert.equal(result.source, "cache");
+      assert.equal(result.path, cachePath);
+      assert.deepEqual(result.buffer, payload);
+      assert.deepEqual(loader.getCachedBuffer(), payload);
+      assert.equal(fetchCalls, 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("unlinks a corrupted cached bundle and replaces it via verified download", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mermaid-corrupt-"));
+    try {
+      const framesDir = path.join(tmpDir, "frames");
+      const cachePath = resolveMermaidBundlePath(framesDir);
+      const goodPayload = Buffer.from("/* good downloaded mermaid */");
+      const badPayload = Buffer.from("/* corrupted bytes */");
+      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+      fs.writeFileSync(cachePath, badPayload);
+
+      let unlinked = false;
+      const origUnlink = fs.promises.unlink;
+      fs.promises.unlink = async (target) => {
+        if (target === cachePath) unlinked = true;
+        return origUnlink.call(fs.promises, target);
+      };
+
+      try {
+        let fetchCalls = 0;
+        const loader = createMermaidBundleLoader({
+          framesDir,
+          env: {},
+          sha256: sha256Hex(goodPayload),
+          urls: ["https://cdn-primary.example/mermaid.min.js"],
+          fetchImpl: async () => {
+            fetchCalls += 1;
+            return makeChunkedResponse([goodPayload]);
+          }
+        });
+
+        const result = await loader.ensureBundle();
+        assert.equal(unlinked, true, "corrupted cache file must be unlinked before download");
+        assert.equal(fetchCalls, 1);
+        assert.equal(result.source, "download");
+        assert.equal(result.path, cachePath);
+        assert.deepEqual(result.buffer, goodPayload);
+        assert.deepEqual(fs.readFileSync(cachePath), goodPayload);
+        assert.deepEqual(
+          fs.readdirSync(path.dirname(cachePath)),
+          [`mermaid-${MERMAID_VERSION}.min.js`]
+        );
+      } finally {
+        fs.promises.unlink = origUnlink;
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to secondary URL on 500 or hash mismatch and writes atomically with no leftover tmp", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mermaid-fallback-"));
+    try {
+      const goodPayload = Buffer.from("/* verified fallback mermaid */");
+      const wrongPayload = Buffer.from("/* wrong hash */");
+      const primaryUrl = "https://cdn-primary.example/mermaid.min.js";
+      const fallbackUrl = "https://cdn-fallback.example/mermaid.min.js";
+
+      for (const primaryMode of ["500", "bad-hash"]) {
+        const framesDir = path.join(tmpDir, `frames-${primaryMode}`);
+        const requested = [];
+        const loader = createMermaidBundleLoader({
+          framesDir,
+          env: {},
+          sha256: sha256Hex(goodPayload),
+          urls: [primaryUrl, fallbackUrl],
+          fetchImpl: async (url) => {
+            requested.push(url);
+            if (url === primaryUrl) {
+              return primaryMode === "500"
+                ? makeChunkedResponse([], { status: 500 })
+                : makeChunkedResponse([wrongPayload]);
+            }
+            const mid = Math.floor(goodPayload.length / 2);
+            return makeChunkedResponse([
+              goodPayload.subarray(0, mid),
+              goodPayload.subarray(mid)
+            ]);
+          }
+        });
+
+        const first = await loader.ensureBundle();
+        assert.deepEqual(requested, [primaryUrl, fallbackUrl]);
+        assert.equal(first.source, "download");
+        assert.deepEqual(first.buffer, goodPayload);
+        assert.deepEqual(loader.getCachedBuffer(), goodPayload);
+        const cachePath = resolveMermaidBundlePath(framesDir);
+        assert.deepEqual(fs.readFileSync(cachePath), goodPayload);
+        assert.deepEqual(
+          fs.readdirSync(path.dirname(cachePath)),
+          [`mermaid-${MERMAID_VERSION}.min.js`]
+        );
+
+        const second = await loader.ensureBundle();
+        assert.equal(second.source, "cache");
+        assert.deepEqual(second.buffer, goodPayload);
+        assert.equal(requested.length, 2, "subsequent call must reuse cached bundle");
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts downloads exceeding maxBytes without writing unverified files", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mermaid-cap-"));
+    try {
+      const framesDir = path.join(tmpDir, "frames");
+      const goodPayload = Buffer.from("ok-size");
+      const primaryUrl = "https://cdn-primary.example/mermaid.min.js";
+      const headerUrl = "https://cdn-header.example/mermaid.min.js";
+      const streamUrl = "https://cdn-stream.example/mermaid.min.js";
+      let streamResp = null;
+
+      const loader = createMermaidBundleLoader({
+        framesDir,
+        env: {},
+        sha256: sha256Hex(goodPayload),
+        urls: [headerUrl, streamUrl, primaryUrl],
+        maxBytes: 16,
+        fetchImpl: async (url) => {
+          if (url === headerUrl) {
+            return makeChunkedResponse([Buffer.from("x")], {
+              headers: { "content-length": "999" }
+            });
+          }
+          if (url === streamUrl) {
+            streamResp = makeChunkedResponse([
+              Buffer.alloc(10, 0x61),
+              Buffer.alloc(10, 0x62),
+              Buffer.alloc(10, 0x63)
+            ]);
+            return streamResp;
+          }
+          return makeChunkedResponse([goodPayload]);
+        }
+      });
+
+      const res = await loader.ensureBundle();
+      assert.equal(res.source, "download");
+      assert.deepEqual(res.buffer, goodPayload);
+      assert.equal(streamResp?.cancelled, true, "oversized stream must be cancelled immediately");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates concurrent ensureBundle calls into a single download", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mermaid-dedup-"));
+    try {
+      const framesDir = path.join(tmpDir, "frames");
+      const payload = Buffer.from("/* shared concurrent mermaid */");
+      let fetchCalls = 0;
+
+      const loader = createMermaidBundleLoader({
+        framesDir,
+        env: {},
+        sha256: sha256Hex(payload),
+        urls: ["https://cdn-primary.example/mermaid.min.js"],
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          await new Promise((r) => setTimeout(r, 40));
+          return makeChunkedResponse([payload]);
+        }
+      });
+
+      const [r1, r2] = await Promise.all([
+        loader.ensureBundle(),
+        loader.ensureBundle()
+      ]);
+
+      assert.equal(fetchCalls, 1);
+      assert.equal(r1.source, "download");
+      assert.equal(r2.source, "download");
+      assert.deepEqual(r1.buffer, payload);
+      assert.deepEqual(r2.buffer, payload);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("throws MERMAID_UNAVAILABLE when all URLs fail offline without writing cache files", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mermaid-offline-"));
+    try {
+      const framesDir = path.join(tmpDir, "frames");
+      const loader = createMermaidBundleLoader({
+        framesDir,
+        env: {},
+        sha256: sha256Hex(Buffer.from("expected")),
+        urls: [
+          "https://cdn-primary.example/mermaid.min.js",
+          "https://cdn-fallback.example/mermaid.min.js"
+        ],
+        fetchImpl: async () => {
+          throw new Error("network unreachable");
+        }
+      });
+
+      await assert.rejects(
+        () => loader.ensureBundle(),
+        (err) =>
+          err instanceof Error &&
+          err.code === "MERMAID_UNAVAILABLE" &&
+          /offline/i.test(err.message) &&
+          /HERDR_MERMAID_JS/.test(err.message)
+      );
+      assert.equal(fs.existsSync(resolveMermaidBundlePath(framesDir)), false);
+      assert.equal(loader.getCachedBuffer(), null);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up temp file and throws MERMAID_UNAVAILABLE when atomic rename fails", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mermaid-tmpclean-"));
+    try {
+      const framesDir = path.join(tmpDir, "frames");
+      const payload = Buffer.from("/* verified mermaid */");
+      const origRename = fs.promises.rename;
+      fs.promises.rename = async () => {
+        throw new Error("simulated rename failure");
+      };
+
+      try {
+        const loader = createMermaidBundleLoader({
+          framesDir,
+          env: {},
+          sha256: sha256Hex(payload),
+          urls: ["https://cdn-primary.example/mermaid.min.js"],
+          fetchImpl: async () => makeChunkedResponse([payload])
+        });
+
+        await assert.rejects(
+          () => loader.ensureBundle(),
+          (err) => err instanceof Error && err.code === "MERMAID_UNAVAILABLE"
+        );
+        const vendorDir = path.dirname(resolveMermaidBundlePath(framesDir));
+        const leftover = fs.existsSync(vendorDir) ? fs.readdirSync(vendorDir) : [];
+        assert.deepEqual(leftover, []);
+      } finally {
+        fs.promises.rename = origRename;
+      }
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
