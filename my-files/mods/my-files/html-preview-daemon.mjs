@@ -22,7 +22,7 @@ import {
 export const DAEMON_VERSION = "1.0.0";
 const DEFAULT_CACHE_REL_PREFIX = "data/my-files-preview";
 const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
-const DEFAULT_BROWSER_GRACE_MS = 900_000;
+const DEFAULT_BROWSER_GRACE_MS = 0;
 const DEFAULT_MAX_ACTIVE_SESSIONS = 6;
 const DEFAULT_NEXT_FRAME_TIMEOUT_MS = 20_000;
 const MAX_NEXT_FRAME_TIMEOUT_MS = 60_000;
@@ -725,8 +725,11 @@ export async function startPreviewDaemon({
       };
 
       assetServer._server?.on("request", () => {
-        if (session.externalBrowserUntil > 0 && !session.closed) {
-          session.externalBrowserUntil = Date.now() + browserGraceMs;
+        if (!session.closed) {
+          session.lastUsedAt = Date.now();
+          if (browserGraceMs > 0 && session.externalBrowserUntil > 0) {
+            session.externalBrowserUntil = Date.now() + browserGraceMs;
+          }
         }
       });
 
@@ -1293,11 +1296,11 @@ export async function startPreviewDaemon({
         }
 
         if (method === "POST" && action === "mark-external-browser") {
-          session.externalBrowserUntil = Date.now() + browserGraceMs;
+          session.externalBrowserUntil = browserGraceMs > 0 ? Date.now() + browserGraceMs : 0;
           writeJson(res, 200, {
             ok: true,
             previewUrl: session.previewUrl,
-            expiresInMs: browserGraceMs
+            expiresInMs: browserGraceMs > 0 ? browserGraceMs : 0
           });
           return;
         }

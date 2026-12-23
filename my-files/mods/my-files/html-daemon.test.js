@@ -2558,6 +2558,59 @@ describe("html-preview-daemon", () => {
     }
   });
 
+  it("closes external-browser asset URLs immediately on session close and daemon shutdown by default", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-no-grace-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "a.html"), "<h1>A</h1>");
+    fs.writeFileSync(path.join(rootDir, "b.html"), "<h1>B</h1>");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: fakeBrowser,
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const s1 = await client.openSession({ root: rootDir, path: "a.html", width: 320, height: 240, dpr: 1 });
+      const s2 = await client.openSession({ root: rootDir, path: "b.html", width: 320, height: 240, dpr: 1 });
+
+      const m1 = await client.markExternalBrowser(s1.sessionId);
+      const m2 = await client.markExternalBrowser(s2.sessionId);
+      assert.equal(m1.expiresInMs, 0);
+      assert.equal(m2.expiresInMs, 0);
+
+      const res1 = await fetch(s1.previewUrl);
+      assert.equal(res1.status, 200);
+      await res1.text();
+
+      await client.close(s1.sessionId);
+      await assert.rejects(() => fetch(s1.previewUrl));
+      assert.equal(fakeBrowser.created[0].closed, true);
+
+      const res2 = await fetch(s2.previewUrl);
+      assert.equal(res2.status, 200);
+      await res2.text();
+
+      await client.shutdown(true);
+      await new Promise((r) => setTimeout(r, 150));
+      await assert.rejects(() => fetch(s2.previewUrl));
+      assert.equal(fakeBrowser.created[1].closed, true);
+      assert.equal(fs.existsSync(lockfilePath), false);
+      const leftoverFrames = fs.existsSync(framesDir) ? fs.readdirSync(framesDir) : [];
+      assert.deepEqual(leftoverFrames, []);
+    } finally {
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("supports all control endpoints, AbortSignal, media fetch, and --ensure lockfile CLI", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-api-"));
     const rootDir = path.join(tmpDir, "site");

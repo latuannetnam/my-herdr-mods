@@ -429,8 +429,6 @@ export default class Files extends View {
     this.sessionPaused = false;
     this.sessionHibernated = false;
     this.resumingSession = false;
-    this.openedInBrowser = false;
-    this.browserSessionIds = new Set();
     this.previewUrl = null;
     this.framePath = null;
     this.frameLayerState = null;
@@ -545,27 +543,45 @@ export default class Files extends View {
       this.standaloneWatchHandle = null;
     }
     const client = this.daemonClient;
-    const targets = new Map();
+    const targets = new Set();
     if (this.sessionId) {
-      targets.set(this.sessionId, Boolean(this.openedInBrowser || this.browserSessionIds.has(this.sessionId)));
+      targets.add(this.sessionId);
       this.sessionId = null;
     }
     for (const snap of this.saved.values()) {
-      if (snap?.sessionId && !targets.has(snap.sessionId)) {
-        targets.set(snap.sessionId, Boolean(snap.openedInBrowser || this.browserSessionIds.has(snap.sessionId)));
+      if (snap?.sessionId) {
+        targets.add(snap.sessionId);
       }
     }
-    if (!client || targets.size === 0) return;
+    const shouldShutdownDaemon = this.role === "sidebar";
+    if (!shouldShutdownDaemon && (!client || targets.size === 0)) return;
 
     const abort = createAbortHandle();
-    const req = Promise.allSettled(
-      [...targets.entries()].map(([id, keepForBrowser]) =>
-        (keepForBrowser
-          ? client.pause(id, abort.signal)
-          : client.close(id, abort.signal)
-        ).catch(() => null)
-      )
-    );
+    const jobs = [];
+    if (client) {
+      for (const id of targets) {
+        jobs.push(client.close(id, abort.signal).catch(() => null));
+      }
+    }
+    if (shouldShutdownDaemon) {
+      if (client) {
+        jobs.push(client.shutdown(true, abort.signal).catch(() => null));
+      } else {
+        jobs.push((async () => {
+          try {
+            const raw = await readTextFile(this.daemonPaths().lockfilePath);
+            if (!raw || abort.signal?.aborted) return;
+            const info = JSON.parse(raw);
+            if (!info?.port || !info?.token || abort.signal?.aborted) return;
+            const fallbackClient = createHtmlPreviewClient({ port: info.port, token: info.token });
+            await fallbackClient.shutdown(true, abort.signal).catch(() => null);
+          } catch {
+            // Daemon not running or lockfile unreadable during shutdown.
+          }
+        })());
+      }
+    }
+    const req = Promise.allSettled(jobs);
 
     if (typeof cx?.sleep === "function") {
       await Promise.race([
@@ -676,12 +692,11 @@ export default class Files extends View {
     }
   }
 
-  teardownSession(sessionId, openedInBrowser, { forcePause = false } = {}) {
+  teardownSession(sessionId, { forcePause = false } = {}) {
     if (!sessionId || !this.daemonClient) return Promise.resolve();
     const client = this.daemonClient;
     const abort = createAbortHandle();
-    const keepForBrowser = Boolean(openedInBrowser || this.browserSessionIds.has(sessionId));
-    const call = (forcePause || keepForBrowser)
+    const call = forcePause
       ? client.pause(sessionId, abort.signal)
       : client.close(sessionId, abort.signal);
     return call.catch(() => null);
@@ -691,13 +706,11 @@ export default class Files extends View {
     this.sessionGen += 1;
     this.stopLongPoll();
     const oldSessionId = this.sessionId;
-    const oldOpenedInBrowser = this.openedInBrowser;
     this.sessionId = null;
     this.openingHtml = false;
     this.resumingSession = false;
     this.sessionPaused = false;
     this.sessionHibernated = false;
-    this.openedInBrowser = false;
     this.reloadingHtml = false;
     this.previewUrl = null;
     this.framePath = null;
@@ -727,7 +740,7 @@ export default class Files extends View {
     this.pendingWheelX = 0;
     this.pendingWheelY = 0;
     if (oldSessionId) {
-      this.teardownSession(oldSessionId, oldOpenedInBrowser, { forcePause });
+      this.teardownSession(oldSessionId, { forcePause });
     }
   }
 
@@ -949,7 +962,6 @@ export default class Files extends View {
         }
         this.sessionId = res.sessionId;
         this.previewUrl = res.previewUrl || null;
-        this.openedInBrowser = this.browserSessionIds.has(res.sessionId);
         this.lastSentCssW = res.width || width;
         this.lastSentCssH = res.height || height;
         this.lastSentDpr = dpr;
@@ -1397,19 +1409,11 @@ export default class Files extends View {
     const sessionId = this.sessionId;
     const client = this.daemonClient;
     const fallbackUrl = this.previewUrl;
-    const wasAlreadyMarked = this.browserSessionIds.has(sessionId);
-    this.browserSessionIds.add(sessionId);
-    if (this.sessionId === sessionId) this.openedInBrowser = true;
     cx.spawn(async () => {
       try {
         const res = await client.markExternalBrowser(sessionId);
-        if (this.sessionId === sessionId) this.openedInBrowser = true;
         openUrlInOsBrowser(res?.previewUrl || fallbackUrl);
       } catch {
-        if (!wasAlreadyMarked) {
-          this.browserSessionIds.delete(sessionId);
-          if (this.sessionId === sessionId) this.openedInBrowser = false;
-        }
         if (fallbackUrl) openUrlInOsBrowser(fallbackUrl);
       }
     });
@@ -1904,7 +1908,6 @@ export default class Files extends View {
           file: this.file,
           viewMode: this.viewMode,
           sessionId: this.sessionId,
-          openedInBrowser: Boolean(this.openedInBrowser || (this.sessionId && this.browserSessionIds.has(this.sessionId))),
           sessionHibernated: this.sessionHibernated,
           previewUrl: this.previewUrl,
           framePath: this.framePath,
@@ -1969,7 +1972,7 @@ export default class Files extends View {
       this.stopLongPoll();
       this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.rawLoading = false; this.fileError = null;
       this.sessionId = null; this.openingHtml = false; this.resumingSession = false; this.sessionPaused = false;
-      this.sessionHibernated = false; this.openedInBrowser = false; this.reloadingHtml = false;
+      this.sessionHibernated = false; this.reloadingHtml = false;
       this.previewUrl = null; this.framePath = null; this.frameLayerState = null; this.frameLayers = []; this.frameSeq = 0; this.frameWidth = 0; this.frameHeight = 0;
       this.currentPath = ""; this.currentPathFromDaemon = false; this.pageTitle = ""; this.cursor = "default";
       this.blockedExternal = 0; this.canGoBack = false; this.canGoForward = false;
@@ -2003,7 +2006,6 @@ export default class Files extends View {
           }
         } else if (saved.sessionId) {
           this.sessionId = saved.sessionId;
-          this.openedInBrowser = Boolean(saved.openedInBrowser || this.browserSessionIds.has(saved.sessionId));
           this.sessionHibernated = Boolean(saved.sessionHibernated);
           this.previewUrl = saved.previewUrl || null;
           this.framePath = saved.framePath || null;
