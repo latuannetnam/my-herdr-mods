@@ -1388,17 +1388,20 @@ describe("BrowserController real browser integration", () => {
       });
 
       await session.navigate(`${sessionOrigin}/slider.html`);
+      await session._send("Page.bringToFront").catch(() => {});
+      await session._eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
       const rect = await session._eval(`(() => {
         const r = document.getElementById("price").getBoundingClientRect();
         return { left: r.left, top: r.top, width: r.width, height: r.height };
       })()`);
       const y = Math.round(rect.top + rect.height / 2);
       const startX = Math.round(rect.left + rect.width * 0.6); // value 10
+      const hitId = await session._eval(`document.elementFromPoint(${startX}, ${y})?.id || ""`);
 
       // Find exact x coordinate that produces value "8" on this browser's range thumb geometry.
       let targetX = Math.round(rect.left + rect.width * 0.4);
       await session.dispatchMouse({ type: "down", button: "left", buttons: 1, x: startX, y, clickCount: 1 });
-      for (let x = targetX - 8; x <= targetX + 8; x++) {
+      for (let x = targetX - 16; x <= targetX + 16; x++) {
         await session.dispatchMouse({ type: "move", button: "left", buttons: 1, x, y, clickCount: 1, queryCursor: false });
         const v = await session._eval(`document.getElementById("price").value`);
         if (v === "8") {
@@ -1414,7 +1417,11 @@ describe("BrowserController real browser integration", () => {
 
       const finalVal = await session._eval(`document.getElementById("price").value`);
       const outVal = await session._eval(`document.getElementById("out").textContent`);
-      assert.equal(finalVal, "8", "range slider must land on exact value 8");
+      assert.equal(
+        finalVal,
+        "8",
+        `range slider must land on exact value 8 (rect=${JSON.stringify(rect)}, hitId=${hitId}, startX=${startX}, targetX=${targetX}, y=${y})`
+      );
       assert.equal(outVal, "8");
       assert.ok(frames.length >= 1);
       assert.equal(

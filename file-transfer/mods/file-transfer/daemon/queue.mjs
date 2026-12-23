@@ -782,6 +782,9 @@ export class TransferQueue {
       job.elapsedMs = baseElapsed + (Date.now() - runStart);
       job.speedBps = 0;
       job.currentFile = null;
+      if (this.activeControl === ctrl) {
+        this.activeControl = null;
+      }
       job.status = "completed";
       job.finishedAt = Date.now();
       this._recordEvent("completed", job);
@@ -792,15 +795,24 @@ export class TransferQueue {
       job.currentFile = null;
       if (ctrl.cancelRequested) {
         await this._deletePartQuietly(job.destEndpoint, ctrl.currentPartPath || job.currentPartPath || `${job.destPath}.herdr-part`);
+        if (this.activeControl === ctrl) {
+          this.activeControl = null;
+        }
         job.currentPartPath = null;
         job.status = "cancelled";
         job.finishedAt = Date.now();
       } else if (ctrl.pauseRequested) {
+        if (this.activeControl === ctrl) {
+          this.activeControl = null;
+        }
         job.status = "paused";
         job.resumeFromPart = true;
       } else {
         await this.registry.recycleDataChannel(job.sourceEndpoint).catch(() => {});
         await this.registry.recycleDataChannel(job.destEndpoint).catch(() => {});
+        if (this.activeControl === ctrl) {
+          this.activeControl = null;
+        }
         job.status = "failed";
         job.resumeFromPart = true;
         job.error = String(err?.message || err);
