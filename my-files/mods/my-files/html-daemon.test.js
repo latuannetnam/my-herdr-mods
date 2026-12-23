@@ -303,6 +303,82 @@ describe("CdpConnection", () => {
       await server.close();
     }
   });
+
+  it("handles 64-bit payload length (127), fragmented text frames, and server close (0x8) (node-net-fallback)", async () => {
+    const server = await createMockWsServer((msg, send, socket) => {
+      if (msg.method === "Test.ext64") {
+        const payload = Buffer.from(
+          JSON.stringify({ id: msg.id, result: { value: "big64-" + "a".repeat(120) } }),
+          "utf8"
+        );
+        const header = Buffer.alloc(10);
+        header[0] = 0x81;
+        header[1] = 127;
+        header.writeBigUInt64BE(BigInt(payload.length), 2);
+        const combined = Buffer.concat([header, payload]);
+        // Deliver split across small chunks to exercise ByteQueue.
+        socket.write(combined.subarray(0, 5));
+        setImmediate(() => {
+          socket.write(combined.subarray(5, 30));
+          setImmediate(() => {
+            socket.write(combined.subarray(30));
+          });
+        });
+      } else if (msg.method === "Test.frag") {
+        const full = Buffer.from(
+          JSON.stringify({ id: msg.id, result: { value: "fragmented-ok" } }),
+          "utf8"
+        );
+        const mid = Math.floor(full.length / 2);
+        const p1 = full.subarray(0, mid);
+        const p2 = full.subarray(mid);
+        // fin=0 text frame (0x01), then fin=1 continuation frame (0x80)
+        socket.write(Buffer.concat([Buffer.from([0x01, p1.length]), p1]));
+        socket.write(Buffer.concat([Buffer.from([0x80, p2.length]), p2]));
+      } else if (msg.method === "Test.closeMe") {
+        socket.write(Buffer.from([0x88, 0x00]));
+      }
+    });
+
+    const conn = new CdpConnection({ WebSocketImpl: null });
+    try {
+      await conn.connect(server.wsUrl);
+      const ext64 = await conn.send("Test.ext64");
+      assert.equal(ext64.value, "big64-" + "a".repeat(120));
+
+      const frag = await conn.send("Test.frag");
+      assert.equal(frag.value, "fragmented-ok");
+
+      await assert.rejects(() => conn.send("Test.closeMe"), /closed/i);
+    } finally {
+      await conn.close();
+      await server.close();
+    }
+  });
+
+  it("times out stalled WebSocket handshake cleanly via connectTimeoutMs (node-net-fallback)", async () => {
+    const netMod = await import("node:net");
+    const stalledSockets = new Set();
+    const rawServer = netMod.default.createServer((sock) => {
+      stalledSockets.add(sock);
+      sock.on("close", () => stalledSockets.delete(sock));
+      sock.on("error", () => {});
+    });
+    await new Promise((resolve) => rawServer.listen(0, "127.0.0.1", resolve));
+    const { port } = rawServer.address();
+
+    const conn = new CdpConnection({ WebSocketImpl: null, connectTimeoutMs: 60 });
+    try {
+      await assert.rejects(
+        () => conn.connect(`ws://127.0.0.1:${port}/devtools/browser/hang`),
+        /timed out/i
+      );
+    } finally {
+      await conn.close();
+      for (const s of stalledSockets) s.destroy();
+      await new Promise((resolve) => rawServer.close(resolve));
+    }
+  });
 });
 
 describe("PageSession request policy & link interception", () => {
@@ -525,6 +601,237 @@ describe("PageSession request policy & link interception", () => {
     await session.resume();
     assert.equal(calls.some((c) => c.method === "Page.startScreencast"), true);
     assert.equal(frames.length, countAfterPause + 1);
+  });
+
+  it("closes popup targets immediately and enables Fetch on OOPIFs before resuming", async () => {
+    const calls = [];
+    const handlers = new Map();
+    const cdp = {
+      async send(method, params, sessionId) {
+        calls.push({ method, params, sessionId });
+        if (method === "Page.getFrameTree") {
+          return { frameTree: { frame: { id: "main-frame" } } };
+        }
+        return {};
+      },
+      on(event, handler) {
+        if (!handlers.has(event)) handlers.set(event, new Set());
+        handlers.get(event).add(handler);
+        return () => handlers.get(event)?.delete(handler);
+      }
+    };
+    const emit = (event, params, sessionId) => {
+      for (const fn of handlers.get(event) || []) fn(params, sessionId);
+    };
+
+    const session = new PageSession({
+      cdp,
+      cdpSessionId: "cdp-page",
+      appSessionId: "s-auto",
+      targetId: "page-target-1",
+      browserContextId: "bc-auto",
+      sessionOrigin: "http://127.0.0.1:45678",
+      allowExternal: false
+    });
+    await session.init();
+
+    assert.equal(
+      calls.some(
+        (c) =>
+          c.method === "Target.setAutoAttach" &&
+          c.sessionId === "cdp-page" &&
+          c.params.autoAttach === true &&
+          c.params.waitForDebuggerOnStart === true &&
+          c.params.flatten === true
+      ),
+      true
+    );
+
+    // Popup target opened by page (delivered at browser level or page session)
+    emit(
+      "Target.attachedToTarget",
+      {
+        sessionId: "popup-sess-1",
+        waitingForDebugger: true,
+        targetInfo: {
+          targetId: "popup-target-1",
+          type: "page",
+          openerId: "page-target-1",
+          url: "https://external.example/popup"
+        }
+      },
+      undefined
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(
+      calls.some(
+        (c) => c.method === "Target.closeTarget" && c.params.targetId === "popup-target-1"
+      ),
+      true
+    );
+    assert.equal(
+      calls.some(
+        (c) =>
+          c.method === "Runtime.runIfWaitingForDebugger" &&
+          c.sessionId === "popup-sess-1"
+      ),
+      false
+    );
+
+    // OOPIF iframe attached to page session
+    emit(
+      "Target.attachedToTarget",
+      {
+        sessionId: "oopif-sess-1",
+        waitingForDebugger: true,
+        targetInfo: {
+          targetId: "oopif-target-1",
+          type: "iframe",
+          url: "https://embed.example/frame"
+        }
+      },
+      "cdp-page"
+    );
+    await new Promise((r) => setImmediate(r));
+    const fetchIdx = calls.findIndex(
+      (c) => c.method === "Fetch.enable" && c.sessionId === "oopif-sess-1"
+    );
+    const resumeIdx = calls.findIndex(
+      (c) =>
+        c.method === "Runtime.runIfWaitingForDebugger" &&
+        c.sessionId === "oopif-sess-1"
+    );
+    assert.ok(fetchIdx >= 0, "OOPIF must receive Fetch.enable");
+    assert.ok(resumeIdx > fetchIdx, "Fetch.enable must precede Runtime.runIfWaitingForDebugger");
+
+    // Verify Fetch.requestPaused on the OOPIF replies on the child sessionId
+    emit(
+      "Fetch.requestPaused",
+      {
+        requestId: "oopif-req-1",
+        request: { url: "https://cdn.example.com/tracker.js" },
+        resourceType: "Script",
+        frameId: "oopif-frame-1"
+      },
+      "oopif-sess-1"
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(
+      calls.some(
+        (c) =>
+          c.method === "Fetch.failRequest" &&
+          c.sessionId === "oopif-sess-1" &&
+          c.params.requestId === "oopif-req-1"
+      ),
+      true
+    );
+
+    await session.close();
+  });
+
+  it("does not treat Document requests with frameId as top-level when _mainFrameId is null", async () => {
+    const calls = [];
+    const externalClicks = [];
+    const cdp = {
+      async send(method, params, sessionId) {
+        calls.push({ method, params, sessionId });
+        return {};
+      },
+      on() {
+        return () => {};
+      }
+    };
+
+    const session = new PageSession({
+      cdp,
+      cdpSessionId: "cdp-null-main",
+      appSessionId: "s-null",
+      targetId: "t-null",
+      browserContextId: "bc-null",
+      sessionOrigin: "http://127.0.0.1:45678",
+      allowExternal: false,
+      onExternalClick: (url) => externalClicks.push(url)
+    });
+    assert.equal(session._mainFrameId, null);
+
+    await session.handleFetchPaused({
+      requestId: "sub-doc-1",
+      request: { url: "https://cdn.example.com/iframe.html" },
+      resourceType: "Document",
+      frameId: "subframe-1"
+    });
+
+    assert.deepEqual(externalClicks, []);
+    assert.equal(session.getBlockedSummary().count, 1);
+    assert.equal(
+      calls.some(
+        (c) => c.method === "Fetch.failRequest" && c.params.requestId === "sub-doc-1"
+      ),
+      true
+    );
+  });
+
+  it("suppresses stale captureLosslessPng frames when paused in flight and leaves screencast stopped on concurrent pause during resume", async () => {
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
+    const screencastOps = [];
+    let releaseCapture;
+    let releaseStart;
+
+    const cdp = {
+      async send(method) {
+        if (method === "Page.captureScreenshot") {
+          await new Promise((resolve) => {
+            releaseCapture = resolve;
+          });
+          return { data: fakePng };
+        }
+        if (method === "Page.startScreencast") {
+          screencastOps.push("start");
+          await new Promise((resolve) => {
+            releaseStart = resolve;
+          });
+          return {};
+        }
+        if (method === "Page.stopScreencast") {
+          screencastOps.push("stop");
+          return {};
+        }
+        return {};
+      },
+      on() {
+        return () => {};
+      }
+    };
+
+    const frames = [];
+    const session = new PageSession({
+      cdp,
+      cdpSessionId: "cdp-race",
+      appSessionId: "s-race",
+      targetId: "t-race",
+      browserContextId: "bc-race",
+      onFrame: (f) => frames.push(f)
+    });
+
+    // pause() during in-flight captureLosslessPng()
+    const capPromise = session.captureLosslessPng();
+    await new Promise((r) => setImmediate(r));
+    await session.pause();
+    releaseCapture();
+    const capBuf = await capPromise;
+    assert.equal(capBuf.length, 0);
+    assert.equal(frames.length, 0);
+
+    // concurrent pause() during resume()
+    screencastOps.length = 0;
+    const resumePromise = session.resume();
+    await new Promise((r) => setImmediate(r));
+    await session.pause();
+    releaseStart();
+    await resumePromise;
+    assert.equal(session._paused, true);
+    assert.equal(screencastOps[screencastOps.length - 1], "stop");
+    assert.equal(frames.length, 0);
   });
 });
 

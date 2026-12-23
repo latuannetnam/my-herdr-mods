@@ -16,6 +16,7 @@ const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_FRAME_BYTES = 64 * 1024 * 1024;
 const MAX_STDERR_CHARS = 16 * 1024;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 10000;
 const DEFAULT_LOAD_TIMEOUT_MS = 8000;
 const DEFAULT_SETTLE_DELAY_MS = 120;
 const DEFAULT_CURSOR_THROTTLE_MS = 60;
@@ -227,7 +228,70 @@ function encodeMaskedClientFrame(opcode, payloadBuf) {
   return Buffer.concat([header, mask, masked]);
 }
 
-function createLoopbackWsTransport(wsUrl, { onText, onClose, onError }) {
+class ByteQueue {
+  constructor() {
+    this._chunks = [];
+    this._headOffset = 0;
+    this.length = 0;
+  }
+
+  push(chunk) {
+    if (!chunk || chunk.length === 0) return;
+    this._chunks.push(chunk);
+    this.length += chunk.length;
+  }
+
+  peek(n) {
+    if (n <= 0 || this.length < n) return null;
+    const first = this._chunks[0];
+    const avail = first.length - this._headOffset;
+    if (avail >= n) {
+      return first.subarray(this._headOffset, this._headOffset + n);
+    }
+    const out = Buffer.allocUnsafe(n);
+    let written = 0;
+    let idx = 0;
+    let offset = this._headOffset;
+    while (written < n) {
+      const chunk = this._chunks[idx++];
+      const take = Math.min(n - written, chunk.length - offset);
+      chunk.copy(out, written, offset, offset + take);
+      written += take;
+      offset = 0;
+    }
+    return out;
+  }
+
+  consume(n) {
+    if (n <= 0) return Buffer.alloc(0);
+    const out = this.peek(n);
+    if (!out) return null;
+    let remaining = n;
+    this.length -= n;
+    while (remaining > 0) {
+      const first = this._chunks[0];
+      const avail = first.length - this._headOffset;
+      if (avail > remaining) {
+        this._headOffset += remaining;
+        remaining = 0;
+      } else {
+        remaining -= avail;
+        this._chunks.shift();
+        this._headOffset = 0;
+      }
+    }
+    if (this.length === 0) {
+      this._chunks = [];
+      this._headOffset = 0;
+    }
+    return out;
+  }
+}
+
+function createLoopbackWsTransport(
+  wsUrl,
+  { onText, onClose, onError, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS }
+) {
   const parsed = new URL(wsUrl);
   if (parsed.protocol !== "ws:") {
     return Promise.reject(new Error(`Unsupported WebSocket protocol: ${parsed.protocol}`));
@@ -249,12 +313,25 @@ function createLoopbackWsTransport(wsUrl, { onText, onClose, onError }) {
     let settled = false;
     let closed = false;
     let handshakeDone = false;
-    let buf = Buffer.alloc(0);
+    const queue = new ByteQueue();
     let fragChunks = null;
+    let fragBytes = 0;
 
     const socket = net.connect({ host, port });
 
+    const connectTimer = setTimeout(() => {
+      if (!settled) {
+        failConnect(new Error(`WebSocket connect timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+    connectTimer.unref?.();
+
+    const clearConnectTimer = () => {
+      clearTimeout(connectTimer);
+    };
+
     const failConnect = (err) => {
+      clearConnectTimer();
       if (!settled) {
         settled = true;
         reject(err);
@@ -267,6 +344,7 @@ function createLoopbackWsTransport(wsUrl, { onText, onClose, onError }) {
     };
 
     const closeGracefully = () => {
+      clearConnectTimer();
       if (closed) return;
       closed = true;
       if (handshakeDone && !socket.destroyed) {
@@ -283,27 +361,30 @@ function createLoopbackWsTransport(wsUrl, { onText, onClose, onError }) {
     };
 
     const processFrames = () => {
-      while (buf.length >= 2 && !closed) {
-        const fin = (buf[0] & 0x80) !== 0;
-        const opcode = buf[0] & 0x0f;
-        const masked = (buf[1] & 0x80) !== 0;
-        let len = buf[1] & 0x7f;
-        let offset = 2;
+      while (queue.length >= 2 && !closed) {
+        const prefix = queue.peek(2);
+        const fin = (prefix[0] & 0x80) !== 0;
+        const opcode = prefix[0] & 0x0f;
+        const masked = (prefix[1] & 0x80) !== 0;
+        let len = prefix[1] & 0x7f;
+        let headerLen = 2;
 
         if (len === 126) {
-          if (buf.length < 4) return;
-          len = buf.readUInt16BE(2);
-          offset = 4;
+          headerLen = 4;
+          const ext = queue.peek(headerLen);
+          if (!ext) return;
+          len = ext.readUInt16BE(2);
         } else if (len === 127) {
-          if (buf.length < 10) return;
-          const bigLen = buf.readBigUInt64BE(2);
+          headerLen = 10;
+          const ext = queue.peek(headerLen);
+          if (!ext) return;
+          const bigLen = ext.readBigUInt64BE(2);
           if (bigLen > BigInt(MAX_WS_FRAME_BYTES)) {
             onError(new Error("WebSocket frame exceeds size limit"));
             closeGracefully();
             return;
           }
           len = Number(bigLen);
-          offset = 10;
         }
 
         if (len > MAX_WS_FRAME_BYTES) {
@@ -313,12 +394,12 @@ function createLoopbackWsTransport(wsUrl, { onText, onClose, onError }) {
         }
 
         const maskLen = masked ? 4 : 0;
-        if (buf.length < offset + maskLen + len) return;
+        if (queue.length < headerLen + maskLen + len) return;
 
-        const maskKey = masked ? buf.subarray(offset, offset + 4) : null;
-        offset += maskLen;
-        const payload = Buffer.from(buf.subarray(offset, offset + len));
-        buf = buf.subarray(offset + len);
+        queue.consume(headerLen);
+        const maskKey = masked ? Buffer.from(queue.consume(4)) : null;
+        const rawPayload = queue.consume(len);
+        const payload = masked && maskKey ? Buffer.from(rawPayload) : rawPayload;
 
         if (masked && maskKey) {
           for (let i = 0; i < payload.length; i++) {
@@ -345,21 +426,28 @@ function createLoopbackWsTransport(wsUrl, { onText, onClose, onError }) {
         }
         if (opcode === 0x1 || opcode === 0x0) {
           if (opcode === 0x1 && !fin) {
+            if (payload.length > MAX_WS_FRAME_BYTES) {
+              onError(new Error("Fragmented WebSocket message exceeds size limit"));
+              closeGracefully();
+              return;
+            }
             fragChunks = [payload];
+            fragBytes = payload.length;
             continue;
           }
           if (opcode === 0x0) {
             if (!fragChunks) continue;
             fragChunks.push(payload);
-            const total = fragChunks.reduce((n, c) => n + c.length, 0);
-            if (total > MAX_WS_FRAME_BYTES) {
+            fragBytes += payload.length;
+            if (fragBytes > MAX_WS_FRAME_BYTES) {
               onError(new Error("Fragmented WebSocket message exceeds size limit"));
               closeGracefully();
               return;
             }
             if (fin) {
-              const full = Buffer.concat(fragChunks);
+              const full = Buffer.concat(fragChunks, fragBytes);
               fragChunks = null;
+              fragBytes = 0;
               onText(full.toString("utf8"));
             }
             continue;
@@ -386,17 +474,17 @@ function createLoopbackWsTransport(wsUrl, { onText, onClose, onError }) {
     });
 
     socket.on("data", (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+      queue.push(chunk);
       if (!handshakeDone) {
-        const sepIdx = buf.indexOf("\r\n\r\n");
+        const probe = queue.peek(Math.min(queue.length, 16385));
+        const sepIdx = probe ? probe.indexOf("\r\n\r\n") : -1;
         if (sepIdx === -1) {
-          if (buf.length > 16384) {
+          if (queue.length > 16384) {
             failConnect(new Error("WebSocket handshake headers too large"));
           }
           return;
         }
-        const rawHeaders = buf.subarray(0, sepIdx).toString("latin1");
-        buf = buf.subarray(sepIdx + 4);
+        const rawHeaders = queue.consume(sepIdx + 4).subarray(0, sepIdx).toString("latin1");
         const lines = rawHeaders.split("\r\n");
         const statusLine = lines[0] || "";
         if (!/^HTTP\/1\.[01]\s+101\b/.test(statusLine)) {
@@ -417,6 +505,7 @@ function createLoopbackWsTransport(wsUrl, { onText, onClose, onError }) {
           return;
         }
 
+        clearConnectTimer();
         handshakeDone = true;
         settled = true;
         resolve({
@@ -444,6 +533,7 @@ function createLoopbackWsTransport(wsUrl, { onText, onClose, onError }) {
     });
 
     socket.on("close", () => {
+      clearConnectTimer();
       if (!settled) {
         failConnect(new Error("WebSocket closed before handshake completed"));
       } else if (!closed) {
@@ -454,13 +544,31 @@ function createLoopbackWsTransport(wsUrl, { onText, onClose, onError }) {
   });
 }
 
-function createNativeWsTransport(WebSocketImpl, wsUrl, { onText, onClose, onError }) {
+function createNativeWsTransport(
+  WebSocketImpl,
+  wsUrl,
+  { onText, onClose, onError, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS }
+) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let closed = false;
     const ws = new WebSocketImpl(wsUrl);
 
+    const connectTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors.
+      }
+      reject(new Error(`WebSocket connect timed out after ${timeoutMs}ms`));
+      handleClose();
+    }, timeoutMs);
+    connectTimer.unref?.();
+
     const handleClose = () => {
+      clearTimeout(connectTimer);
       if (closed) return;
       closed = true;
       onClose();
@@ -468,6 +576,7 @@ function createNativeWsTransport(WebSocketImpl, wsUrl, { onText, onClose, onErro
 
     const onOpen = () => {
       if (settled) return;
+      clearTimeout(connectTimer);
       settled = true;
       resolve({
         send(text) {
@@ -477,6 +586,7 @@ function createNativeWsTransport(WebSocketImpl, wsUrl, { onText, onClose, onErro
           ws.send(text);
         },
         close() {
+          clearTimeout(connectTimer);
           if (closed) return;
           closed = true;
           try {
@@ -532,10 +642,12 @@ function createNativeWsTransport(WebSocketImpl, wsUrl, { onText, onClose, onErro
 export class CdpConnection {
   constructor({
     WebSocketImpl = globalThis.WebSocket,
-    commandTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS
+    commandTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+    connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS
   } = {}) {
     this._WebSocketImpl = WebSocketImpl;
     this._commandTimeoutMs = commandTimeoutMs;
+    this._connectTimeoutMs = connectTimeoutMs;
     this._transport = null;
     this._nextId = 0;
     this._pending = new Map();
@@ -551,14 +663,19 @@ export class CdpConnection {
     const callbacks = {
       onText: (text) => this._handleMessage(text),
       onClose: () => this._handleClose(),
-      onError: () => {}
+      onError: () => {},
+      timeoutMs: this._connectTimeoutMs
     };
 
-    if (typeof this._WebSocketImpl === "function") {
-      this._transport = await createNativeWsTransport(this._WebSocketImpl, wsUrl, callbacks);
-    } else {
-      this._transport = await createLoopbackWsTransport(wsUrl, callbacks);
+    const transport = typeof this._WebSocketImpl === "function"
+      ? await createNativeWsTransport(this._WebSocketImpl, wsUrl, callbacks)
+      : await createLoopbackWsTransport(wsUrl, callbacks);
+
+    if (this._closed) {
+      transport.close();
+      throw new Error("CDP connection closed");
     }
+    this._transport = transport;
   }
 
   _handleMessage(text) {
@@ -792,6 +909,8 @@ export class PageSession {
     this._onClosed = onClosed;
 
     this._seq = 0;
+    this._stateEpoch = 0;
+    this._emitChain = Promise.resolve();
     this._paused = false;
     this._closed = false;
     this._settleTimer = null;
@@ -801,6 +920,7 @@ export class PageSession {
     this._zoomScriptId = null;
     this._blockedCount = 0;
     this._blockedOrigins = new Set();
+    this._childSessions = new Map();
     this._unsubscribers = [];
     this._loadWaiters = new Set();
     this._frameDirReady = false;
@@ -813,8 +933,22 @@ export class PageSession {
   async init() {
     this._unsubscribers.push(
       this._cdp.on("Fetch.requestPaused", (params, sid) => {
-        if (sid !== this._cdpSessionId) return;
-        this.handleFetchPaused(params).catch(() => {});
+        if (sid !== this._cdpSessionId && !this._childSessions.has(sid)) return;
+        this.handleFetchPaused(params, sid).catch(() => {});
+      }),
+      this._cdp.on("Target.attachedToTarget", (params, sid) => {
+        const openerId = params?.targetInfo?.openerId;
+        const isPageChild = sid === this._cdpSessionId;
+        const isPopupForPage =
+          sid === undefined && Boolean(this._targetId) && openerId === this._targetId;
+        if (!isPageChild && !isPopupForPage) return;
+        this._handleAttachedToTarget(params).catch(() => {});
+      }),
+      this._cdp.on("Target.detachedFromTarget", (params, sid) => {
+        if (sid !== this._cdpSessionId && sid !== undefined) return;
+        if (params?.sessionId) {
+          this._childSessions.delete(params.sessionId);
+        }
       }),
       this._cdp.on("Page.screencastFrame", (params, sid) => {
         if (sid !== this._cdpSessionId) return;
@@ -845,6 +979,11 @@ export class PageSession {
     await this._send("Fetch.enable", {
       patterns: [{ urlPattern: "*", requestStage: "Request" }]
     });
+    await this._send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true
+    }).catch(() => {});
 
     try {
       const tree = await this._send("Page.getFrameTree");
@@ -857,6 +996,59 @@ export class PageSession {
     await this._applyColorScheme();
     await this._installZoomScript();
     await this._startScreencast();
+  }
+
+  async _handleAttachedToTarget(params) {
+    const childSessionId = params?.sessionId;
+    const targetInfo = params?.targetInfo || {};
+    const targetId = targetInfo.targetId;
+    const isPopup =
+      targetInfo.type === "page" ||
+      (Boolean(this._targetId) && targetInfo.openerId === this._targetId);
+
+    if (isPopup) {
+      if (targetId) {
+        await this._cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+      }
+      return;
+    }
+
+    if (this._closed) {
+      if (childSessionId) {
+        await this._cdp
+          .send("Target.detachFromTarget", { sessionId: childSessionId })
+          .catch(() => {});
+      }
+      return;
+    }
+
+    if (!childSessionId) return;
+
+    this._childSessions.set(childSessionId, { targetId, targetInfo });
+
+    await this._cdp
+      .send(
+        "Fetch.enable",
+        { patterns: [{ urlPattern: "*", requestStage: "Request" }] },
+        childSessionId
+      )
+      .catch(() => {});
+
+    if (!this._closed && targetInfo.type === "iframe") {
+      await this._cdp
+        .send(
+          "Target.setAutoAttach",
+          { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+          childSessionId
+        )
+        .catch(() => {});
+    }
+
+    if (!this._closed && params?.waitingForDebugger !== false) {
+      await this._cdp
+        .send("Runtime.runIfWaitingForDebugger", {}, childSessionId)
+        .catch(() => {});
+    }
   }
 
   async _applyViewport() {
@@ -970,18 +1162,21 @@ export class PageSession {
     this._handleLinkUrl(params?.url);
   }
 
-  async handleFetchPaused(params) {
+  async handleFetchPaused(params, sessionId = this._cdpSessionId) {
     const requestId = params?.requestId;
     if (!requestId) return;
 
+    const sendOnSession = (method, cmdParams) =>
+      this._cdp.send(method, cmdParams, sessionId).catch(() => {});
+
     const fail = () =>
-      this._send("Fetch.failRequest", {
+      sendOnSession("Fetch.failRequest", {
         requestId,
         errorReason: "BlockedByClient"
-      }).catch(() => {});
+      });
 
     const cont = () =>
-      this._send("Fetch.continueRequest", { requestId }).catch(() => {});
+      sendOnSession("Fetch.continueRequest", { requestId });
 
     if (params.responseErrorReason !== undefined || params.responseStatusCode !== undefined) {
       await cont();
@@ -995,8 +1190,10 @@ export class PageSession {
     }
 
     const isTopDocument =
+      sessionId === this._cdpSessionId &&
       params.resourceType === "Document" &&
-      (!this._mainFrameId || !params.frameId || params.frameId === this._mainFrameId);
+      ((this._mainFrameId !== null && params.frameId === this._mainFrameId) ||
+        !params.frameId);
 
     if (isTopDocument) {
       let parsed = null;
@@ -1120,34 +1317,53 @@ export class PageSession {
     return meta;
   }
 
-  async _emitFrame({ data, ext, quality }) {
-    if (this._closed) return null;
-    const seq = ++this._seq;
-    const fileName = `${this._appSessionId}-f${seq}.${ext}`;
-    let fullPath = null;
-
-    if (this._frameDir) {
-      if (!this._frameDirReady) {
-        await fs.promises.mkdir(this._frameDir, { recursive: true });
-        this._frameDirReady = true;
+  _emitFrame({ data, ext, quality, expectedEpoch = this._stateEpoch }) {
+    const run = async () => {
+      if (this._closed || this._paused || expectedEpoch !== this._stateEpoch) {
+        return null;
       }
-      fullPath = path.join(this._frameDir, fileName);
-      const tmpPath = `${fullPath}.tmp`;
-      await fs.promises.writeFile(tmpPath, data);
-      await fs.promises.rename(tmpPath, fullPath);
-    }
+      const seq = ++this._seq;
+      const fileName = `${this._appSessionId}-f${seq}.${ext}`;
+      let fullPath = null;
 
-    this._onFrame?.({
-      seq,
-      framePath: fileName,
-      fullPath,
-      data,
-      ext,
-      quality,
-      width: this._width,
-      height: this._height
-    });
-    return seq;
+      if (this._frameDir) {
+        if (!this._frameDirReady) {
+          await fs.promises.mkdir(this._frameDir, { recursive: true });
+          this._frameDirReady = true;
+        }
+        if (this._closed || this._paused || expectedEpoch !== this._stateEpoch) {
+          return null;
+        }
+        fullPath = path.join(this._frameDir, fileName);
+        const tmpPath = `${fullPath}.tmp`;
+        await fs.promises.writeFile(tmpPath, data);
+        if (this._closed || this._paused || expectedEpoch !== this._stateEpoch) {
+          await fs.promises.unlink(tmpPath).catch(() => {});
+          return null;
+        }
+        await fs.promises.rename(tmpPath, fullPath);
+      }
+
+      if (this._closed || this._paused || expectedEpoch !== this._stateEpoch) {
+        return null;
+      }
+
+      this._onFrame?.({
+        seq,
+        framePath: fileName,
+        fullPath,
+        data,
+        ext,
+        quality,
+        width: this._width,
+        height: this._height
+      });
+      return seq;
+    };
+
+    const resultPromise = this._emitChain.then(run, run);
+    this._emitChain = resultPromise.catch(() => null);
+    return resultPromise;
   }
 
   _clearSettleTimer() {
@@ -1159,10 +1375,11 @@ export class PageSession {
 
   _scheduleSettleCapture() {
     if (this._paused || this._closed) return;
+    const epoch = this._stateEpoch;
     this._clearSettleTimer();
     this._settleTimer = setTimeout(() => {
       this._settleTimer = null;
-      this.captureLosslessPng().catch(() => {});
+      this.captureLosslessPng(epoch).catch(() => {});
     }, this._settleDelayMs);
   }
 
@@ -1172,9 +1389,12 @@ export class PageSession {
     }
     if (this._paused || this._closed || typeof params?.data !== "string") return;
 
+    const epoch = this._stateEpoch;
     const data = Buffer.from(params.data, "base64");
-    await this._emitFrame({ data, ext: "jpg", quality: "fast" });
-    this._scheduleSettleCapture();
+    await this._emitFrame({ data, ext: "jpg", quality: "fast", expectedEpoch: epoch });
+    if (!this._paused && !this._closed && epoch === this._stateEpoch) {
+      this._scheduleSettleCapture();
+    }
   }
 
   async navigate(url) {
@@ -1389,29 +1609,49 @@ export class PageSession {
     }
   }
 
-  async captureLosslessPng() {
+  async captureLosslessPng(expectedEpoch = this._stateEpoch) {
     this._clearSettleTimer();
-    if (this._closed) return Buffer.alloc(0);
+    if (this._closed || this._paused || expectedEpoch !== this._stateEpoch) {
+      return Buffer.alloc(0);
+    }
     const res = await this._send("Page.captureScreenshot", { format: "png" });
+    if (this._closed || this._paused || expectedEpoch !== this._stateEpoch) {
+      return Buffer.alloc(0);
+    }
     const data = typeof res?.data === "string"
       ? Buffer.from(res.data, "base64")
       : Buffer.alloc(0);
     if (data.length > 0) {
-      await this._emitFrame({ data, ext: "png", quality: "lossless" });
+      const seq = await this._emitFrame({
+        data,
+        ext: "png",
+        quality: "lossless",
+        expectedEpoch
+      });
+      if (seq === null) {
+        return Buffer.alloc(0);
+      }
     }
     return data;
   }
 
   async pause() {
+    this._stateEpoch += 1;
     this._paused = true;
     this._clearSettleTimer();
     await this._stopScreencast();
   }
 
   async resume() {
+    if (this._closed) return;
+    const epoch = ++this._stateEpoch;
     this._paused = false;
     await this._startScreencast();
-    await this.captureLosslessPng().catch(() => {});
+    if (this._closed || this._paused || epoch !== this._stateEpoch) {
+      await this._stopScreencast();
+      return;
+    }
+    await this.captureLosslessPng(epoch).catch(() => {});
   }
 
   getBlockedSummary() {
@@ -1423,9 +1663,11 @@ export class PageSession {
 
   async close() {
     if (this._closed) return;
+    this._stateEpoch += 1;
     this._closed = true;
     this._clearSettleTimer();
     this._resolveLoadWaiters();
+    this._childSessions.clear();
 
     for (const unsub of this._unsubscribers) {
       unsub();
@@ -1577,6 +1819,32 @@ export class BrowserController {
 
       conn = this._connectionFactory();
       await conn.connect(wsUrl);
+
+      if (typeof conn.on === "function") {
+        conn.on("Target.attachedToTarget", (params, sid) => {
+          if (sid !== undefined) return;
+          const targetInfo = params?.targetInfo || {};
+          const openerId = targetInfo.openerId;
+          const isManagedPopup =
+            targetInfo.type === "page" &&
+            Boolean(openerId) &&
+            [...this._sessions].some((s) => s._targetId === openerId);
+          if (isManagedPopup && targetInfo.targetId) {
+            conn.send("Target.closeTarget", { targetId: targetInfo.targetId }).catch(() => {});
+            return;
+          }
+          if (!isManagedPopup && targetInfo.type === "page" && !openerId && params?.waitingForDebugger && params?.sessionId) {
+            conn.send("Runtime.runIfWaitingForDebugger", {}, params.sessionId).catch(() => {});
+          }
+        });
+        await conn
+          .send("Target.setAutoAttach", {
+            autoAttach: true,
+            waitForDebuggerOnStart: true,
+            flatten: true
+          })
+          .catch(() => {});
+      }
 
       this._browserPath = browserPath;
       this._proc = proc;
