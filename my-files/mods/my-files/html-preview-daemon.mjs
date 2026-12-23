@@ -1057,6 +1057,10 @@ export async function startPreviewDaemon({
           let consumed = false;
           await enqueueSessionInput(session, async () => {
             if (session.closed) throw makeHttpError(404, `Session not found: ${sessionId}`);
+            if (session.hibernated && body?.type === "down" && body?.key === "Escape") {
+              consumed = false;
+              return;
+            }
             if (session.hibernated) {
               await withLifecycleLock(() => reviveSessionIfNeeded(session, session.currentPath));
             }

@@ -173,10 +173,16 @@ export function createMermaidBundleLoader({
         signal: controller.signal
       });
       if (!res || !res.ok) {
+        await res?.body?.cancel?.().catch(() => {});
         throw new Error(`HTTP ${res?.status ?? "error"}`);
       }
       if (res.url) {
-        assertHttpsUrl(res.url);
+        try {
+          assertHttpsUrl(res.url);
+        } catch (err) {
+          await res.body?.cancel?.().catch(() => {});
+          throw err;
+        }
       }
 
       const lenHeader = res.headers?.get?.("content-length");

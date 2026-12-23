@@ -2608,7 +2608,7 @@ export default class Files extends View {
     const isMermaidUnavailable = err.kind === "mermaid_unavailable";
     const isRemoteWin = err.kind === "remote_windows";
     const canSimpleHtml = isNoBrowser && !this.isMermaid && !this.isMermaidMarkdown;
-    const canSimpleMarkdown = this.isMermaidMarkdown && this.rawText !== null;
+    const canSimpleMarkdown = this.isMermaidMarkdown && isMarkdownPath(this.currentPath || this.file) && this.rawText !== null;
     const heading = isNoBrowser
       ? "Local Edge/Chrome not found"
       : isMermaidUnavailable
@@ -2896,6 +2896,7 @@ export default class Files extends View {
               (this.isMermaid || this.isMermaidMarkdown) &&
               this.sessionId &&
               !this.sessionPaused &&
+              !this.sessionHibernated &&
               this.viewMode === "preview" &&
               this.daemonClient
             ) {

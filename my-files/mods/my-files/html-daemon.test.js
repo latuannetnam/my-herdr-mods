@@ -1322,6 +1322,96 @@ describe("PageSession request policy & link interception", () => {
     assert.equal(readyIdx <= 2, true, "wait must abort promptly once paused");
   });
 
+  it("suppresses stale captureLosslessPng when paused and resumed during _waitForMermaidReady", async () => {
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
+    for (const action of ["navigate", "reload", "historyMove"]) {
+      let releaseWait;
+      const enteredWait = new Promise((resolve) => {
+        releaseWait = resolve;
+      });
+      let pausedDuringWait = false;
+      const cdp = {
+        async send(method, params) {
+          if (method === "Page.navigate" || method === "Page.reload" || method === "Page.navigateToHistoryEntry") {
+            setImmediate(() => session._resolveLoadWaiters());
+            return method === "Page.navigate" ? { frameId: "main-frame" } : {};
+          }
+          if (method === "Page.getNavigationHistory") {
+            return {
+              currentIndex: 1,
+              entries: [
+                { id: 1, url: "http://127.0.0.1:45678/a.md" },
+                { id: 2, url: "http://127.0.0.1:45678/b.md" }
+              ]
+            };
+          }
+          if (method === "Runtime.evaluate") {
+            if (params.expression.includes("__herdrMermaidReady")) {
+              if (!pausedDuringWait) {
+                pausedDuringWait = true;
+                releaseWait();
+                await new Promise((resolve) => setTimeout(resolve, 15));
+              }
+              return { result: { value: true } };
+            }
+            if (params.expression === "document.title") {
+              return { result: { value: "Mermaid Doc" } };
+            }
+          }
+          if (method === "Page.captureScreenshot") {
+            return { data: fakePng };
+          }
+          return {};
+        },
+        on() {
+          return () => {};
+        }
+      };
+
+      const session = new PageSession({
+        cdp,
+        cdpSessionId: `cdp-mm-epoch-${action}`,
+        appSessionId: `s-mm-epoch-${action}`,
+        targetId: `t-mm-epoch-${action}`,
+        browserContextId: `bc-mm-epoch-${action}`,
+        sessionOrigin: "http://127.0.0.1:45678",
+        renderMarkdownDocs: true
+      });
+
+      const captureEpochs = [];
+      const origCapture = session.captureLosslessPng.bind(session);
+      session.captureLosslessPng = async (expectedEpoch) => {
+        captureEpochs.push(expectedEpoch);
+        return origCapture(expectedEpoch);
+      };
+
+      const opPromise =
+        action === "navigate"
+          ? session.navigate("http://127.0.0.1:45678/b.md")
+          : action === "reload"
+            ? session.reload()
+            : session.historyMove("back");
+
+      await enteredWait;
+      const staleEpoch = session._stateEpoch;
+      await session.pause();
+      await session.resume();
+      await opPromise;
+
+      assert.equal(
+        captureEpochs.includes(staleEpoch),
+        false,
+        `${action} must not call captureLosslessPng with stale epoch ${staleEpoch} (got ${JSON.stringify(captureEpochs)})`
+      );
+      assert.equal(
+        captureEpochs.length,
+        1,
+        `${action} should emit only the resume capture, got ${JSON.stringify(captureEpochs)}`
+      );
+      await session.close();
+    }
+  });
+
   it("handles two-stage Escape via window.__herdrCloseFocusModal() in dispatchKey", async () => {
     const calls = [];
     let modalOpen = true;
@@ -3741,6 +3831,48 @@ describe("html-preview-daemon", () => {
     }
   });
 
+  it("returns { ok: true, consumed: false } without reviving on Escape when hibernated", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-mm-hib-esc-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "one.mmd"), "flowchart LR\nA-->B\n");
+    fs.writeFileSync(path.join(rootDir, "other.html"), "<h1>Other</h1>");
+    const stubPath = path.join(tmpDir, "mermaid-stub.js");
+    fs.writeFileSync(stubPath, "/* stub */");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      maxActiveSessions: 1,
+      browserController: fakeBrowser,
+      env: { ...process.env, HERDR_MERMAID_JS: stubPath },
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const opened = await client.openSession({ root: rootDir, path: "one.mmd", width: 400, height: 300, dpr: 1 });
+      const id = opened.sessionId;
+      // Opening a second session hibernates the first (maxActiveSessions: 1).
+      await client.openSession({ root: rootDir, path: "other.html", width: 400, height: 300, dpr: 1 });
+      const createdBefore = fakeBrowser.created.length;
+      const beforePoll = await client.nextFrame(id, { after: 999, timeout: 1000 });
+      assert.equal(beforePoll.hibernated, true);
+
+      const res = await client.key(id, { type: "down", key: "Escape", code: "Escape", text: "", modifiers: 0 });
+      assert.deepEqual(res, { ok: true, consumed: false });
+      assert.equal(fakeBrowser.created.length, createdBefore, "Escape on hibernated session must not revive browser page");
+      const afterPoll = await client.nextFrame(id, { after: 999, timeout: 1000 });
+      assert.equal(afterPoll.hibernated, true);
+    } finally {
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("renders Mermaid markdown E2E with offline stub, zoom controls, Focus Modal Escape, and dark theme re-render", async (t) => {
     const browserPath = findBrowserBinary();
     if (!browserPath) {
@@ -3921,7 +4053,10 @@ describe("mermaid-bundle", () => {
     return crypto.createHash("sha256").update(buf).digest("hex");
   }
 
-  function makeChunkedResponse(chunks, { status = 200, headers = {} } = {}) {
+  function makeChunkedResponse(
+    chunks,
+    { status = 200, headers = {}, url = "https://cdn-primary.example/mermaid.min.js" } = {}
+  ) {
     let idx = 0;
     let cancelled = false;
     const headerMap = new Map(
@@ -3930,7 +4065,7 @@ describe("mermaid-bundle", () => {
     return {
       ok: status >= 200 && status < 300,
       status,
-      url: "https://cdn-primary.example/mermaid.min.js",
+      url,
       headers: {
         get(name) {
           return headerMap.get(String(name).toLowerCase()) ?? null;
@@ -4143,9 +4278,10 @@ describe("mermaid-bundle", () => {
       const primaryUrl = "https://cdn-primary.example/mermaid.min.js";
       const fallbackUrl = "https://cdn-fallback.example/mermaid.min.js";
 
-      for (const primaryMode of ["500", "bad-hash"]) {
+      for (const primaryMode of ["500", "http-redirect", "bad-hash"]) {
         const framesDir = path.join(tmpDir, `frames-${primaryMode}`);
         const requested = [];
+        let primaryResponse = null;
         const loader = createMermaidBundleLoader({
           framesDir,
           env: {},
@@ -4154,9 +4290,17 @@ describe("mermaid-bundle", () => {
           fetchImpl: async (url) => {
             requested.push(url);
             if (url === primaryUrl) {
-              return primaryMode === "500"
-                ? makeChunkedResponse([], { status: 500 })
-                : makeChunkedResponse([wrongPayload]);
+              if (primaryMode === "500") {
+                primaryResponse = makeChunkedResponse([], { status: 500 });
+              } else if (primaryMode === "http-redirect") {
+                primaryResponse = makeChunkedResponse([goodPayload], {
+                  status: 200,
+                  url: "http://insecure.example/mermaid.min.js"
+                });
+              } else {
+                primaryResponse = makeChunkedResponse([wrongPayload]);
+              }
+              return primaryResponse;
             }
             const mid = Math.floor(goodPayload.length / 2);
             return makeChunkedResponse([
@@ -4168,6 +4312,9 @@ describe("mermaid-bundle", () => {
 
         const first = await loader.ensureBundle();
         assert.deepEqual(requested, [primaryUrl, fallbackUrl]);
+        if (primaryMode === "500" || primaryMode === "http-redirect") {
+          assert.equal(primaryResponse.cancelled, true, `expected body.cancel() for ${primaryMode}`);
+        }
         assert.equal(first.source, "download");
         assert.deepEqual(first.buffer, goodPayload);
         assert.deepEqual(loader.getCachedBuffer(), goodPayload);

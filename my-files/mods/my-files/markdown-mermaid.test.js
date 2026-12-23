@@ -442,4 +442,191 @@ test("zoom-out and Ctrl+Wheel down do not jump up to 25% when auto-fitted below 
     preventDefault() {}
   });
   assert.equal(pctBtn.textContent, "20%");
+
+  // Horizontal wheel scroll with Ctrl held (deltaY === 0) must not zoom or preventDefault.
+  let hPrevented = false;
+  viewport.dispatch("wheel", {
+    ctrlKey: true,
+    metaKey: false,
+    deltaX: 120,
+    deltaY: 0,
+    clientX: 320,
+    clientY: 240,
+    preventDefault() { hPrevented = true; }
+  });
+  assert.equal(hPrevented, false);
+  assert.equal(pctBtn.textContent, "20%");
+});
+
+test("mountSvg strips inline event handlers and unsafe href/xlink:href/formaction URLs while keeping safe links", async () => {
+  const html = wrapStandaloneMermaidDocument("flowchart LR\nA-->B");
+  const [inlineScript] = extractInlineScripts(html);
+
+  const makeMockNode = (nodeName, attrs = [], descendants = []) => {
+    const attrList = attrs.map((a) => ({ ...a }));
+    const node = {
+      nodeName,
+      attributes: attrList,
+      style: { maxWidth: "" },
+      viewBox: { baseVal: { width: 400, height: 200 } },
+      setAttribute() {},
+      getAttribute() { return null; },
+      getBoundingClientRect() { return { width: 400, height: 200 }; },
+      querySelectorAll(sel) { return sel === "*" ? descendants : []; },
+      removeAttribute(name) {
+        const idx = attrList.findIndex((a) => a.name === name);
+        if (idx >= 0) attrList.splice(idx, 1);
+      },
+      removeAttributeNS(ns, localName) {
+        const idx = attrList.findIndex(
+          (a) => a.namespaceURI === ns && (a.localName || a.name) === localName
+        );
+        if (idx >= 0) attrList.splice(idx, 1);
+      }
+    };
+    return node;
+  };
+
+  const badJsLink = makeMockNode("a", [{ name: "href", value: "javascript:alert(1)" }]);
+  const badXlink = makeMockNode("a", [
+    {
+      name: "xlink:href",
+      namespaceURI: "http://www.w3.org/1999/xlink",
+      localName: "href",
+      value: "javascript:evil()"
+    }
+  ]);
+  const badVbLink = makeMockNode("a", [{ name: "href", value: "vbscript:msgbox(1)" }]);
+  const badDataHtml = makeMockNode("a", [{ name: "href", value: "data:text/html,<script>alert(1)</script>" }]);
+  const badDataSvg = makeMockNode("image", [{ name: "href", value: "data:image/svg+xml;base64,PHN2Zz4=" }]);
+  const badProtoRel = makeMockNode("a", [{ name: "href", value: "//evil.example/x" }]);
+  const badBackslash1 = makeMockNode("a", [{ name: "href", value: "/\\evil.example/x" }]);
+  const badBackslash2 = makeMockNode("a", [{ name: "href", value: "\\/evil.example/x" }]);
+  const badBackslash3 = makeMockNode("a", [{ name: "href", value: "\\\\evil.example/x" }]);
+  const badFormAction = makeMockNode("button", [{ name: "formaction", value: "javascript:alert(2)" }]);
+  const badHandler = makeMockNode("rect", [
+    { name: "onPointerDown", value: "evil()" },
+    { name: "width", value: "10" },
+    { name: "height", value: "10" }
+  ]);
+  const safeAnchor = makeMockNode("a", [{ name: "href", value: "#section-1" }]);
+  const safeHttps = makeMockNode("a", [{ name: "href", value: "https://example.com/docs" }]);
+  const safeMailto = makeMockNode("a", [{ name: "href", value: "mailto:demo@example.com" }]);
+  const safeRel = makeMockNode("a", [{ name: "href", value: "docs/guide.md" }]);
+  const safeDataImg = makeMockNode("image", [{ name: "href", value: "data:image/png;base64,AAAA" }]);
+  const safeXlink = makeMockNode("a", [
+    {
+      name: "xlink:href",
+      namespaceURI: "http://www.w3.org/1999/xlink",
+      localName: "href",
+      value: "https://example.com/xlink"
+    }
+  ]);
+
+  const fakeSvg = makeMockNode(
+    "svg",
+    [
+      { name: "onclick", value: "alert(1)" },
+      { name: "data-keep", value: "yes" }
+    ],
+    [
+      badJsLink,
+      badXlink,
+      badVbLink,
+      badDataHtml,
+      badDataSvg,
+      badProtoRel,
+      badBackslash1,
+      badBackslash2,
+      badBackslash3,
+      badFormAction,
+      badHandler,
+      safeAnchor,
+      safeHttps,
+      safeMailto,
+      safeRel,
+      safeDataImg,
+      safeXlink
+    ]
+  );
+
+  const makeEl = (tag) => ({
+    tagName: tag,
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    style: { transform: "", height: "", maxWidth: "" },
+    classList: { contains: (c) => c === "herdr-standalone", add() {}, remove() {} },
+    addEventListener() {},
+    setAttribute() {},
+    getAttribute() { return null; },
+    querySelector(sel) { return this._children?.[sel] || null; },
+    querySelectorAll(sel) { return this._lists?.[sel] || []; },
+    replaceChildren() {},
+    appendChild(node) { this._svg = node; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 480 }; },
+    clientWidth: 640,
+    clientHeight: 480
+  });
+
+  const stage = makeEl("div");
+  const viewport = makeEl("div");
+  const srcEl = makeEl("pre");
+  srcEl.textContent = "flowchart LR\nA-->B";
+  const card = makeEl("figure");
+  card._children = {
+    ".herdr-mermaid-viewport": viewport,
+    ".herdr-mermaid-stage": stage,
+    ".herdr-mermaid-src": srcEl,
+    "[data-action='zoom-reset']": null,
+    "[data-action='focus-open']": null
+  };
+  card._lists = { "[data-action]": [] };
+
+  const fakeWindow = {
+    innerHeight: 480,
+    mermaid: {
+      initialize() {},
+      async render() { return { svg: "<svg></svg>" }; }
+    },
+    matchMedia() { return { matches: false, addEventListener() {} }; },
+    addEventListener() {},
+    removeEventListener() {}
+  };
+  const fakeDocument = {
+    body: makeEl("body"),
+    getElementById() { return null; },
+    querySelectorAll(sel) { return sel === ".herdr-mermaid-card" ? [card] : []; },
+    addEventListener() {},
+    importNode(node) { return node; }
+  };
+  class FakeDOMParser {
+    parseFromString() {
+      return { documentElement: fakeSvg, querySelector() { return null; } };
+    }
+  }
+
+  const run = new Function("window", "document", "DOMParser", inlineScript);
+  run(fakeWindow, fakeDocument, FakeDOMParser);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(fakeWindow.__herdrMermaidReady, true);
+  assert.deepEqual(fakeSvg.attributes.map((a) => a.name), ["data-keep"]);
+  assert.deepEqual(badJsLink.attributes, []);
+  assert.deepEqual(badXlink.attributes, []);
+  assert.deepEqual(badVbLink.attributes, []);
+  assert.deepEqual(badDataHtml.attributes, []);
+  assert.deepEqual(badDataSvg.attributes, []);
+  assert.deepEqual(badProtoRel.attributes, []);
+  assert.deepEqual(badBackslash1.attributes, []);
+  assert.deepEqual(badBackslash2.attributes, []);
+  assert.deepEqual(badBackslash3.attributes, []);
+  assert.deepEqual(badFormAction.attributes, []);
+  assert.deepEqual(badHandler.attributes.map((a) => a.name), ["width", "height"]);
+  assert.deepEqual(safeAnchor.attributes.map((a) => a.value), ["#section-1"]);
+  assert.deepEqual(safeHttps.attributes.map((a) => a.value), ["https://example.com/docs"]);
+  assert.deepEqual(safeMailto.attributes.map((a) => a.value), ["mailto:demo@example.com"]);
+  assert.deepEqual(safeRel.attributes.map((a) => a.value), ["docs/guide.md"]);
+  assert.deepEqual(safeDataImg.attributes.map((a) => a.value), ["data:image/png;base64,AAAA"]);
+  assert.deepEqual(safeXlink.attributes.map((a) => a.value), ["https://example.com/xlink"]);
 });

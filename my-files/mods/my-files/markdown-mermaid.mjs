@@ -1189,6 +1189,54 @@ function buildInlineScript() {
     for (var s = 0; s < scripts.length; s++) {
       if (scripts[s].parentNode) scripts[s].parentNode.removeChild(scripts[s]);
     }
+    var safeSvgUrl = function (raw) {
+      if (typeof raw !== "string") return false;
+      var trimmed = raw.trim();
+      if (!trimmed) return false;
+      if (/[\\u0000-\\u001f\\u007f]/.test(trimmed)) return false;
+      var compact = trimmed.replace(/[\\u0000-\\u0020\\u007f]+/g, "");
+      if (!compact) return false;
+      if (/^[/\\\\]{2}/.test(compact)) return false;
+      if (compact.charAt(0) === "#") return true;
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(compact)) {
+        var lower = compact.toLowerCase();
+        if (lower.indexOf("http:") === 0 || lower.indexOf("https:") === 0 || lower.indexOf("mailto:") === 0) return true;
+        return /^data:image\\/(?:png|jpe?g|gif|webp);base64,[a-zA-Z0-9+/=]+$/i.test(compact);
+      }
+      return true;
+    };
+    var allEls = [svgEl];
+    var descendants = svgEl.querySelectorAll ? svgEl.querySelectorAll("*") : [];
+    for (var d = 0; d < descendants.length; d++) {
+      allEls.push(descendants[d]);
+    }
+    for (var i = 0; i < allEls.length; i++) {
+      var el = allEls[i];
+      if (!el || !el.attributes) continue;
+      var toRemove = [];
+      for (var a = 0; a < el.attributes.length; a++) {
+        var attr = el.attributes[a];
+        if (!attr || !attr.name) continue;
+        var attrName = String(attr.name).toLowerCase();
+        var isEvent = attrName.indexOf("on") === 0;
+        var isUrlAttr = attrName === "href" || attrName === "xlink:href" || attrName === "formaction";
+        if (isEvent || (isUrlAttr && !safeSvgUrl(attr.value))) {
+          toRemove.push({
+            name: attr.name,
+            ns: attr.namespaceURI || null,
+            localName: attr.localName || attr.name
+          });
+        }
+      }
+      for (var r = 0; r < toRemove.length; r++) {
+        var rm = toRemove[r];
+        if (rm.ns && typeof el.removeAttributeNS === "function") {
+          el.removeAttributeNS(rm.ns, rm.localName);
+        } else if (typeof el.removeAttribute === "function") {
+          el.removeAttribute(rm.name);
+        }
+      }
+    }
     var imported = document.importNode(svgEl, true);
     var dims = measureSvg(imported);
     imported.setAttribute("width", String(Math.ceil(dims.width)));
@@ -1254,6 +1302,7 @@ function buildInlineScript() {
 
     viewport.addEventListener("wheel", function (e) {
       if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.deltaY === 0) return;
       e.preventDefault();
       if (state.hasError) return;
       var factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;

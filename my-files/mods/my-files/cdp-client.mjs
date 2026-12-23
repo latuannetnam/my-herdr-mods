@@ -1526,9 +1526,12 @@ export class PageSession {
     }
     await this._applyZoomToCurrentDoc();
     const meta = await this._readPageMeta();
-    if (!this._paused) {
+    if (!this._paused && !this._closed) {
+      const epoch = this._stateEpoch;
       await this._waitForMermaidReady();
-      await this.captureLosslessPng().catch(() => {});
+      if (!this._paused && !this._closed && epoch === this._stateEpoch) {
+        await this.captureLosslessPng(epoch).catch(() => {});
+      }
     }
     return meta;
   }
@@ -1547,9 +1550,12 @@ export class PageSession {
     }
     await this._applyZoomToCurrentDoc();
     const meta = await this._readPageMeta();
-    if (!this._paused) {
+    if (!this._paused && !this._closed) {
+      const epoch = this._stateEpoch;
       await this._waitForMermaidReady();
-      await this.captureLosslessPng().catch(() => {});
+      if (!this._paused && !this._closed && epoch === this._stateEpoch) {
+        await this.captureLosslessPng(epoch).catch(() => {});
+      }
     }
     return { title: meta.title, currentPath: meta.currentPath };
   }
@@ -1582,9 +1588,12 @@ export class PageSession {
       await this._applyZoomToCurrentDoc();
     }
     const meta = await this._readPageMeta();
-    if (!this._paused) {
+    if (!this._paused && !this._closed) {
+      const epoch = this._stateEpoch;
       await this._waitForMermaidReady();
-      await this.captureLosslessPng().catch(() => {});
+      if (!this._paused && !this._closed && epoch === this._stateEpoch) {
+        await this.captureLosslessPng(epoch).catch(() => {});
+      }
     }
     return meta;
   }
