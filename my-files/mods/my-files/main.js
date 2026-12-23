@@ -1,6 +1,6 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews,
-// native Markdown rendering, and dual-role interactive HTML/SVG preview (sidebar, split pane, window, popup menu).
-import { View, div, svg, image } from "gpui-kit";
+// native Markdown rendering, dual-role interactive HTML/SVG preview, and native PNG/JPEG image viewing.
+import { View, div, svg, image, Background, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
 import {
   spaces,
@@ -23,11 +23,17 @@ import {
 } from "herdr";
 import {
   isMarkdownPath,
+  isRasterImagePath,
   classifyPreviewKind,
   isNarrowToolbar,
   mapPointerToCss,
   stepZoom,
+  clampZoom,
+  clampPanOffset,
+  computeFitScale,
   HTML_ZOOM_STEPS,
+  IMAGE_ZOOM_STEPS,
+  formatByteSize,
   formatBreadcrumb,
   buildPreviewProps,
   resolveShortcutAction,
@@ -239,12 +245,55 @@ function createAbortHandle() {
   return { signal: undefined, abort: () => {} };
 }
 
+function computeWslDistro(root, on) {
+  if (on) return null;
+  const wslSetting = typeof settings().wsl === "string" && settings().wsl ? settings().wsl : null;
+  return wslSetting && String(root || "").startsWith("/") ? wslSetting : null;
+}
+
 function openUrlInOsBrowser(url) {
   if (typeof url !== "string" || !/^(https?:\/\/|mailto:)/i.test(url)) return;
   const platform = window()?.platform;
   if (platform === "windows") exec("rundll32", ["url.dll,FileProtocolHandler", url]).catch(() => null);
   else if (platform === "macos") exec("open", [url]).catch(() => null);
   else exec("xdg-open", [url]).catch(() => null);
+}
+
+function openPathInOsViewer(filePath) {
+  if (typeof filePath !== "string" || !filePath.trim() || /[\r\n\0]/.test(filePath)) return;
+  const platform = window()?.platform;
+  if (platform === "windows") exec("rundll32", ["url.dll,FileProtocolHandler", filePath]).catch(() => null);
+  else if (platform === "macos") exec("open", [filePath]).catch(() => null);
+  else exec("xdg-open", [filePath]).catch(() => null);
+}
+
+function buildCheckerboardElement(width, height, tileColor, tileSize = 8) {
+  const shellWindow = globalThis.window;
+  if (
+    !Number.isFinite(width) || !Number.isFinite(height) ||
+    width <= 0 || height <= 0 ||
+    typeof shellWindow?.paint_path !== "function" ||
+    typeof Background?.checkerboard !== "function" ||
+    typeof PathBuilder?.fill !== "function"
+  ) {
+    return null;
+  }
+  try {
+    const path = PathBuilder.fill()
+      .move_to(0, 0)
+      .line_to(width, 0)
+      .line_to(width, height)
+      .line_to(0, height)
+      .close()
+      .build();
+    return div()
+      .absolute()
+      .inset_0()
+      .overflow_hidden()
+      .child(shellWindow.paint_path(path, Background.checkerboard(tileColor, tileSize)).size_full());
+  } catch {
+    return null;
+  }
 }
 
 function makeInstanceKey(prefix) {
@@ -345,12 +394,30 @@ export default class Files extends View {
     // Shared preview state across sidebar, pane, and window roles
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
-    this.isMarkdown = false; this.isHtml = false; this.viewMode = "preview"; this.rawText = null;
+    this.isMarkdown = false; this.isHtml = false; this.isImage = false; this.viewMode = "preview"; this.rawText = null;
     this.rawLoading = false; this.rawFilePath = null; this.fileError = null;
     this.hasFileTransfer = false;
     this.lastFtStatusTs = null;
     this.lastFtCheckAt = 0;
     this.ftChecking = false;
+
+    // Native raster image viewer state
+    this.imageMeta = null;
+    this.imageFit = true;
+    this.imageZoom = 100;
+    this.imagePanX = 0;
+    this.imagePanY = 0;
+    this.imageStageWidth = 0;
+    this.imageStageHeight = 0;
+    this.imageLoading = false;
+    this.imageReloading = false;
+    this.imageError = null;
+    this.imageGen = 0;
+    this.imageDragging = false;
+    this.imageDragStartX = 0;
+    this.imageDragStartY = 0;
+    this.imageDragOriginPanX = 0;
+    this.imageDragOriginPanY = 0;
 
     // HTML/SVG daemon & session state
     this.daemonClient = null;
@@ -420,21 +487,29 @@ export default class Files extends View {
       this.currentPath = this.file;
       this.isHtml = isHtmlOrSvg(this.file);
       this.isMarkdown = isMarkdownPath(this.file);
+      this.isImage = !this.isHtml && !this.isMarkdown && isRasterImagePath(this.file);
+      if (this.isImage) {
+        this.imageFit = p.imageFit !== false;
+        this.imageZoom = Number.isFinite(p.zoomPercent) ? clampZoom(p.zoomPercent, IMAGE_ZOOM_STEPS) : 100;
+      }
       this.context = { key: `standalone:${this.on || "local"}:${this.root}`, cwd: this.root, on: this.on };
       if (typeof checking === "function" && checking()) return;
       if (this.file) {
         this.loadStandaloneRepoRoot(cx);
         if (this.isHtml) {
           this.openHtmlSession(cx);
-        } else if (this.isMarkdown) {
-          this.loadRawText(this.file, cx);
+        } else if (this.isImage) {
+          this.loadImageMedia(cx, { silent: false });
         } else {
           this.loadRawText(this.file, cx);
         }
         this.startStandaloneWatch(cx);
       }
       cx.timer.every(1500, cx2 => this.syncVisibilityAndPoll(cx2));
-      cx.timer.every(REMOTE_POLL_MS, cx2 => this.pollRemoteHtmlStat(cx2));
+      cx.timer.every(REMOTE_POLL_MS, cx2 => {
+        this.pollRemoteHtmlStat(cx2);
+        this.pollStandaloneImageMedia(cx2);
+      });
       return;
     }
 
@@ -450,6 +525,7 @@ export default class Files extends View {
 
   async close(cx) {
     this.closing = true;
+    this.imageGen += 1;
     this.stopLongPoll();
     if (this.resizeTimer) {
       try { this.resizeTimer.cancel(); } catch {}
@@ -789,8 +865,7 @@ export default class Files extends View {
     const root = this.root;
     const filePath = this.file;
     const on = this.on ?? null;
-    const wslSetting = !on && typeof settings().wsl === "string" && settings().wsl ? settings().wsl : null;
-    const wslDistro = wslSetting && root.startsWith("/") ? wslSetting : null;
+    const wslDistro = computeWslDistro(root, on);
     const { width, height, dpr } = this.currentStageMetrics();
     const prefKey = `${root}::${filePath}`;
     if (this.role === "sidebar") {
@@ -974,6 +1049,7 @@ export default class Files extends View {
         };
         this.linkedMarkdownDisplayPath = markdownRelPath;
         this.isHtml = false;
+        this.isImage = false;
         this.isMarkdown = true;
         this.viewMode = "preview";
         this.rawText = null;
@@ -991,6 +1067,7 @@ export default class Files extends View {
     };
     this.linkedMarkdownDisplayPath = markdownRelPath;
     this.isHtml = false;
+    this.isImage = false;
     this.isMarkdown = true;
     this.viewMode = "preview";
     this.rawText = null;
@@ -1008,6 +1085,7 @@ export default class Files extends View {
     this.file = ret.file;
     this.currentPath = ret.currentPath || ret.file;
     this.isMarkdown = false;
+    this.isImage = false;
     this.isHtml = true;
     this.viewMode = "preview";
     if (this.sessionId && this.sessionPaused) {
@@ -1326,11 +1404,203 @@ export default class Files extends View {
     else if (action === "toggle_theme") this.toggleHtmlTheme(cx);
   }
 
+  isImageRemoteOrWsl() {
+    return Boolean(this.on || computeWslDistro(this.root, this.on));
+  }
+
+  resetImageState() {
+    this.imageGen += 1;
+    this.imageMeta = null;
+    this.imageFit = true;
+    this.imageZoom = 100;
+    this.imagePanX = 0;
+    this.imagePanY = 0;
+    this.imageLoading = false;
+    this.imageReloading = false;
+    this.imageError = null;
+    this.imageDragging = false;
+  }
+
+  currentImageMetrics() {
+    const zoom = Number(settings().zoom) || 1;
+    const hasMeasuredViewport = this.imageStageWidth > 0 && this.imageStageHeight > 0;
+    const fallbackW = this.role === "sidebar" ? 368 : 760;
+    const fallbackH = this.role === "sidebar" ? 520 : 520;
+    const viewW = hasMeasuredViewport ? this.imageStageWidth / zoom : fallbackW;
+    const viewH = hasMeasuredViewport ? this.imageStageHeight / zoom : fallbackH;
+    const imgW = this.imageMeta?.width > 0 ? this.imageMeta.width : 0;
+    const imgH = this.imageMeta?.height > 0 ? this.imageMeta.height : 0;
+
+    let scale;
+    if (this.imageFit) {
+      scale = (imgW > 0 && imgH > 0)
+        ? computeFitScale({ imgW, imgH, viewW, viewH })
+        : 1;
+    } else {
+      scale = clampZoom(this.imageZoom, IMAGE_ZOOM_STEPS) / 100;
+    }
+
+    const renderW = Math.max(1, Math.round((imgW > 0 ? imgW : viewW) * (imgW > 0 ? scale : (this.imageFit ? 1 : scale))));
+    const renderH = Math.max(1, Math.round((imgH > 0 ? imgH : viewH) * (imgH > 0 ? scale : (this.imageFit ? 1 : scale))));
+    const clamped = clampPanOffset({
+      panX: this.imagePanX,
+      panY: this.imagePanY,
+      contentW: renderW,
+      contentH: renderH,
+      viewW,
+      viewH
+    });
+    const canPan = hasMeasuredViewport && (renderW > viewW || renderH > viewH);
+    const zoomPercent = Math.max(1, Math.round(scale * 100));
+    return {
+      hasMeasuredViewport,
+      viewW,
+      viewH,
+      renderW,
+      renderH,
+      scale,
+      zoomPercent,
+      panX: clamped.panX,
+      panY: clamped.panY,
+      canPan
+    };
+  }
+
+  clampImagePanInPlace() {
+    const m = this.currentImageMetrics();
+    this.imagePanX = m.panX;
+    this.imagePanY = m.panY;
+  }
+
+  setImageFit(cx) {
+    this.imageFit = true;
+    this.imagePanX = 0;
+    this.imagePanY = 0;
+    this.imageDragging = false;
+    cx.notify();
+  }
+
+  setImageZoom(nextZoom, cx) {
+    this.imageFit = false;
+    this.imageZoom = clampZoom(nextZoom, IMAGE_ZOOM_STEPS);
+    this.clampImagePanInPlace();
+    cx.notify();
+  }
+
+  stepImageZoom(dir, cx) {
+    const current = this.currentImageMetrics().zoomPercent;
+    this.setImageZoom(stepZoom(current, dir, IMAGE_ZOOM_STEPS), cx);
+  }
+
+  formatImageMetaText() {
+    const meta = this.imageMeta;
+    if (!meta) return "";
+    const sizeText = formatByteSize(meta.bytes);
+    if (meta.width && meta.height) {
+      return `${meta.width}×${meta.height} · ${sizeText}`;
+    }
+    return sizeText;
+  }
+
+  openImageExternally() {
+    if (!this.file) return;
+    if (this.isImageRemoteOrWsl()) {
+      if (!this.imageMeta?.relPath) return;
+      openPathInOsViewer(joinPath(appHome(), this.imageMeta.relPath));
+      return;
+    }
+    const fullPath = resolveFullFilePath(this.root, null, this.file, this.file);
+    if (fullPath) openPathInOsViewer(fullPath);
+  }
+
+  loadImageMedia(cx, { silent = false } = {}) {
+    if (!this.file || !this.root || this.closing || !cx) return;
+    if (silent && (this.imageReloading || this.imageLoading)) return;
+    const expectedGen = silent ? this.imageGen : ++this.imageGen;
+    const filePath = this.file;
+    const root = this.root;
+    const on = this.on ?? null;
+    const wslDistro = computeWslDistro(root, on);
+    const context = this.context;
+
+    if (silent) {
+      this.imageReloading = true;
+    } else {
+      this.imageReloading = false;
+      this.imageLoading = true;
+      this.imageError = null;
+    }
+
+    cx.spawn(async cx2 => {
+      try {
+        let activeClient = await this.ensureDaemonClient();
+        if (this.imageGen !== expectedGen || this.file !== filePath || !this.current(context) || this.closing) return;
+        let res;
+        try {
+          res = await activeClient.fetchMedia({ root, path: filePath, on, wslDistro });
+        } catch (firstErr) {
+          if (firstErr?.status === 401) {
+            this.daemonClient = null;
+            const freshClient = await this.ensureDaemonClient();
+            if (this.imageGen !== expectedGen || this.file !== filePath || !this.current(context) || this.closing) return;
+            activeClient = freshClient;
+            res = await activeClient.fetchMedia({ root, path: filePath, on, wslDistro });
+          } else {
+            throw firstErr;
+          }
+        }
+        if (this.imageGen !== expectedGen || this.file !== filePath || !this.current(context) || this.closing) return;
+
+        const nextMeta = {
+          relPath: res.relPath,
+          width: Number.isFinite(res.width) && res.width > 0 ? res.width : null,
+          height: Number.isFinite(res.height) && res.height > 0 ? res.height : null,
+          bytes: Number.isFinite(res.bytes) ? res.bytes : 0,
+          mime: typeof res.mime === "string" ? res.mime : "",
+          mtimeKey: res.mtimeKey ?? null
+        };
+        const hadMeta = Boolean(this.imageMeta);
+        const mtimeChanged = !hadMeta || nextMeta.mtimeKey !== this.imageMeta.mtimeKey;
+        const clearedError = Boolean(this.imageError);
+        if (mtimeChanged || clearedError) {
+          this.imageMeta = nextMeta;
+          this.imageError = null;
+          this.clampImagePanInPlace();
+          cx2.notify();
+        }
+      } catch (err) {
+        if (this.imageGen !== expectedGen || this.file !== filePath || !this.current(context) || this.closing) return;
+        if (!silent || err?.status === 404) {
+          this.imageMeta = null;
+          this.imageError = err?.status === 404
+            ? "This file is no longer available"
+            : String(err?.message || err || "Cannot load image preview");
+          cx2.notify();
+        }
+      } finally {
+        if (this.imageGen === expectedGen) {
+          if (silent) {
+            this.imageReloading = false;
+          } else {
+            this.imageLoading = false;
+            cx2.notify();
+          }
+        }
+      }
+    });
+  }
+
+  pollStandaloneImageMedia(cx) {
+    if (this.closing || !this.isImage || !this.file || !this.root) return;
+    if (window()?.visible === false || !this.isTabActive()) return;
+    this.loadImageMedia(cx, { silent: true });
+  }
+
   buildLaunchProps(mode) {
     const knownJailRoot = this.jailRoot || this.repoRoot;
     let launchRoot = this.root || "";
     let launchPath = this.file || "";
-    if (this.currentPathFromDaemon && this.currentPath) {
+    if (!this.isImage && this.currentPathFromDaemon && this.currentPath) {
       if (knownJailRoot) {
         launchRoot = knownJailRoot;
         launchPath = this.currentPath;
@@ -1346,13 +1616,15 @@ export default class Files extends View {
       on: this.on ?? null,
       allowExternal: this.allowExternal,
       colorScheme: this.colorScheme,
-      zoomPercent: this.zoomPercent
+      zoomPercent: this.isImage ? (this.imageFit ? 100 : this.imageZoom) : this.zoomPercent
     });
+    const extra = {};
+    if (this.isImage) extra.imageFit = this.imageFit;
     if (mode === "pane") {
       const tabId = getActiveTabId();
-      if (tabId) return { ...base, tabId };
+      if (tabId) extra.tabId = tabId;
     }
-    return base;
+    return Object.keys(extra).length > 0 ? { ...base, ...extra } : base;
   }
 
   expandToSplitPane(cx) {
@@ -1362,6 +1634,8 @@ export default class Files extends View {
       this.show(null, cx, false, { keepPaused: true });
       cx.notify();
     } else if (this.role === "window" && this.initProps?.overlay) {
+      this.imageGen += 1;
+      this.imageDragging = false;
       this.detachActiveSession({ forcePause: false });
       closeOverlay(this.initProps.overlay);
     }
@@ -1390,6 +1664,8 @@ export default class Files extends View {
   }
 
   closeWindowOverlay() {
+    this.imageGen += 1;
+    this.imageDragging = false;
     this.detachActiveSession({ forcePause: false });
     if (this.initProps?.overlay) closeOverlay(this.initProps.overlay);
   }
@@ -1496,6 +1772,8 @@ export default class Files extends View {
           if (!relevant) continue;
           if (this.isHtml && this.viewMode === "preview" && this.shouldPreviewBeActive()) {
             this.reloadHtmlSession(cx2, true);
+          } else if (this.isImage) {
+            this.loadImageMedia(cx2, { silent: true });
           } else if (this.isMarkdown || this.viewMode === "raw") {
             const fullPath = this.linkedMarkdownReturn && this.rawFilePath
               ? this.rawFilePath
@@ -1607,7 +1885,13 @@ export default class Files extends View {
           repoRoot: this.repoRoot,
           jailRoot: this.jailRoot,
           linkedMarkdownReturn: this.linkedMarkdownReturn,
-          linkedMarkdownDisplayPath: this.linkedMarkdownDisplayPath
+          linkedMarkdownDisplayPath: this.linkedMarkdownDisplayPath,
+          imageMeta: this.imageMeta,
+          imageFit: this.imageFit,
+          imageZoom: this.imageZoom,
+          imagePanX: this.imagePanX,
+          imagePanY: this.imagePanY,
+          imageError: this.imageError
         };
         if (this.sessionId && this.daemonClient) {
           this.pauseHtmlSession(cx);
@@ -1647,7 +1931,9 @@ export default class Files extends View {
       this.lastSentCssW = 0; this.lastSentCssH = 0; this.lastSentDpr = 0;
       this.htmlError = null; this.fallbackSimpleHtml = false; this.simpleHtmlText = null;
       this.dragging = false; this.pendingWheelX = 0; this.pendingWheelY = 0;
-      this.file = null; this.isMarkdown = false; this.isHtml = false;
+      this.resetImageState();
+      this.imageStageWidth = 0; this.imageStageHeight = 0;
+      this.file = null; this.isMarkdown = false; this.isHtml = false; this.isImage = false;
 
       if (saved?.file) {
         this.file = saved.file;
@@ -1658,7 +1944,18 @@ export default class Files extends View {
         this.linkedMarkdownDisplayPath = saved.linkedMarkdownDisplayPath || "";
         this.isHtml = !this.linkedMarkdownReturn && isHtmlOrSvg(saved.file);
         this.isMarkdown = Boolean(this.linkedMarkdownReturn) || isMarkdownPath(saved.file);
-        if (saved.sessionId) {
+        this.isImage = !this.linkedMarkdownReturn && !this.isHtml && !this.isMarkdown && isRasterImagePath(saved.file);
+        if (this.isImage) {
+          this.imageMeta = saved.imageMeta || null;
+          this.imageFit = saved.imageFit !== false;
+          this.imageZoom = Number.isFinite(saved.imageZoom) ? clampZoom(saved.imageZoom, IMAGE_ZOOM_STEPS) : 100;
+          this.imagePanX = Number.isFinite(saved.imagePanX) ? saved.imagePanX : 0;
+          this.imagePanY = Number.isFinite(saved.imagePanY) ? saved.imagePanY : 0;
+          this.imageError = saved.imageError || null;
+          if (!this.imageMeta && !this.imageError && cx) {
+            this.loadImageMedia(cx, { silent: false });
+          }
+        } else if (saved.sessionId) {
           this.sessionId = saved.sessionId;
           this.openedInBrowser = Boolean(saved.openedInBrowser || this.browserSessionIds.has(saved.sessionId));
           this.sessionHibernated = Boolean(saved.sessionHibernated);
@@ -1730,6 +2027,8 @@ export default class Files extends View {
             } else if (this.on && !fromWatch && this.shouldPreviewBeActive()) {
               this.pollRemoteHtmlStat(cx2);
             }
+          } else if (this.isImage) {
+            this.loadImageMedia(cx2, { silent: true });
           } else {
             this.reloadOpenFile(cx2);
           }
@@ -1825,10 +2124,12 @@ export default class Files extends View {
     }
     this.linkedMarkdownReturn = null;
     this.linkedMarkdownDisplayPath = "";
+    this.resetImageState();
     this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.rawLoading = false;
     this.file = path; this.fileError = null;
     this.isMarkdown = isMarkdownPath(path);
     this.isHtml = isHtmlOrSvg(path);
+    this.isImage = !this.isMarkdown && !this.isHtml && isRasterImagePath(path);
     if (!preserveMode) this.viewMode = "preview";
     if (!path || !cx) return;
     if (this.isHtml) {
@@ -1839,6 +2140,12 @@ export default class Files extends View {
       } else {
         this.loadRawText(path, cx);
       }
+      return;
+    }
+    if (this.isImage) {
+      this.currentPath = path;
+      this.currentPathFromDaemon = false;
+      this.loadImageMedia(cx, { silent: false });
       return;
     }
     this.loadRawText(path, cx);
@@ -2469,9 +2776,290 @@ export default class Files extends View {
     return stage;
   }
 
+  renderImageFitToggle(t, stopWindowDrag = false) {
+    const mkBtn = (id, label, active, onClick) => {
+      let el = div()
+        .id(id)
+        .px(6)
+        .py(2)
+        .rounded(4)
+        .text_size(11)
+        .cursor_pointer()
+        .bg(active ? t.selected : t.surface)
+        .text_color(active ? t.foreground : t.muted)
+        .hover(s => s.bg(active ? t.selected : t.hover))
+        .on_click(onClick)
+        .child(label);
+      if (stopWindowDrag) el = el.on_mouse_down("left", stopDragProp);
+      return el;
+    };
+    return h_flex()
+      .id("image-fit-toggle")
+      .flex_none()
+      .gap(2)
+      .p(2)
+      .rounded(6)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(mkBtn("image-mode-fit", "Fit", this.imageFit, (_e, cx) => this.setImageFit(cx)))
+      .child(mkBtn("image-mode-100", "100%", !this.imageFit && this.imageZoom === 100, (_e, cx) => this.setImageZoom(100, cx)));
+  }
+
+  renderImageActionControls(t, { includeSplit, includeWindow, stopWindowDrag }) {
+    const zoomPct = this.currentImageMetrics().zoomPercent;
+    const canOpenExternal = !this.isImageRemoteOrWsl() || Boolean(this.imageMeta?.relPath);
+    const controls = [
+      this.renderImageFitToggle(t, stopWindowDrag),
+      h_flex()
+        .id("image-zoom-group")
+        .flex_none()
+        .gap(1)
+        .items_center()
+        .child(toolbarButton("image-zoom-out", "−", t, (_e, cx) => this.stepImageZoom(-1, cx), { width: 20, stopWindowDrag }))
+        .child(toolbarButton("image-zoom-reset", `${zoomPct}%`, t, (_e, cx) => this.setImageZoom(100, cx), { width: 38, stopWindowDrag }))
+        .child(toolbarButton("image-zoom-in", "+", t, (_e, cx) => this.stepImageZoom(1, cx), { width: 20, stopWindowDrag }))
+    ];
+    if (includeSplit) {
+      controls.push(
+        toolbarButton("image-expand-split", "⤢", t, (_e, cx) => this.expandToSplitPane(cx), { width: 22, stopWindowDrag })
+      );
+    }
+    if (includeWindow) {
+      controls.push(
+        toolbarButton("image-expand-window", "❐", t, (_e, cx) => this.expandToOverlayWindow(cx), { width: 22, stopWindowDrag })
+      );
+    }
+    controls.push(
+      toolbarButton("image-open-external", "↗", t, () => {
+        if (canOpenExternal) this.openImageExternally();
+      }, { muted: !canOpenExternal, width: 22, stopWindowDrag })
+    );
+    return controls;
+  }
+
+  renderImageSubToolbar(t) {
+    const controls = this.renderImageActionControls(t, {
+      includeSplit: true,
+      includeWindow: true,
+      stopWindowDrag: false
+    });
+    const metaText = this.formatImageMetaText();
+    return h_flex()
+      .id("files-image-toolbar")
+      .h(28)
+      .flex_none()
+      .px(10)
+      .gap(4)
+      .items_center()
+      .border_b(1)
+      .border_color(t.border)
+      .bg(t.background)
+      .children(controls)
+      .child(div().flex_1().min_w(0).truncate().text_right().text_size(11).text_color(t.dim).child(metaText));
+  }
+
+  renderImageStage(t) {
+    const isWindow = this.role === "window";
+    const handleImageKeyDown = (e, cx) => {
+      const action = resolveShortcutAction(e, isWindow);
+      if (!action) return;
+      if (action.type === "close_overlay") {
+        cx.stop_propagation();
+        this.closeWindowOverlay();
+      } else if (action.type === "zoom_in") {
+        cx.stop_propagation();
+        this.stepImageZoom(1, cx);
+      } else if (action.type === "zoom_out") {
+        cx.stop_propagation();
+        this.stepImageZoom(-1, cx);
+      } else if (action.type === "zoom_reset") {
+        cx.stop_propagation();
+        this.setImageZoom(100, cx);
+      } else if (action.type === "reload") {
+        cx.stop_propagation();
+        this.loadImageMedia(cx, { silent: false });
+      }
+    };
+
+    if (this.imageError) {
+      return v_flex()
+        .id(`image-error-${this.targetKey}`)
+        .flex_1()
+        .min_h(0)
+        .p(16)
+        .gap(10)
+        .items_center()
+        .justify_center()
+        .bg(t.canvas)
+        .track_focus(this.previewFocus)
+        .on_mouse_down("left", (_e, cx) => {
+          this.previewFocus.focus();
+          cx.stop_propagation();
+        })
+        .on_key_down(handleImageKeyDown)
+        .child(
+          v_flex()
+            .w_full()
+            .max_w(420)
+            .p(14)
+            .gap(8)
+            .rounded(8)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .child(div().font_semibold().text_size(13).text_color(t.foreground).child("Image preview unavailable"))
+            .child(div().text_size(12).text_color(t.muted).child(this.imageError))
+            .child(
+              h_flex()
+                .pt(4)
+                .child(
+                  h_flex()
+                    .id("image-retry-btn")
+                    .px(10)
+                    .h(26)
+                    .rounded(5)
+                    .items_center()
+                    .justify_center()
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_color(t.foreground)
+                    .text_size(12)
+                    .cursor_pointer()
+                    .when(isWindow, el => el.on_mouse_down("left", stopDragProp))
+                    .on_click((_e, cx) => this.loadImageMedia(cx, { silent: false }))
+                    .child("Retry")
+                )
+            )
+        );
+    }
+
+    if (!this.imageMeta?.relPath) {
+      return v_flex()
+        .id(`image-loading-${this.targetKey}`)
+        .flex_1()
+        .min_h(0)
+        .items_center()
+        .justify_center()
+        .bg(t.canvas)
+        .text_size(12)
+        .text_color(t.dim)
+        .track_focus(this.previewFocus)
+        .on_mouse_down("left", (_e, cx) => {
+          this.previewFocus.focus();
+          cx.stop_propagation();
+        })
+        .on_key_down(handleImageKeyDown)
+        .child("Loading image…");
+    }
+
+    const m = this.currentImageMetrics();
+    const isDark = Boolean(settings()?.dark);
+    const checkerBase = isDark ? "#1a1a1a" : "#f0f0f0";
+    const checkerAlt = isDark ? "#262626" : "#dcdcdc";
+    const checkerEl = buildCheckerboardElement(m.renderW, m.renderH, checkerAlt, 8);
+
+    const imgBox = div()
+      .relative()
+      .flex_none()
+      .w(m.renderW)
+      .h(m.renderH)
+      .overflow_hidden()
+      .bg(checkerBase)
+      .when(Boolean(checkerEl), el => el.child(checkerEl))
+      .child(image(this.imageMeta.relPath).size_full());
+
+    let stage = v_flex()
+      .id(`image-stage-${this.targetKey}`)
+      .relative()
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .overflow_hidden()
+      .bg(t.canvas)
+      .track_focus(this.previewFocus)
+      .when(this.imageDragging, el => el.cursor_grabbing())
+      .when(!this.imageDragging && m.canPan, el => el.cursor_grab())
+      .on_size_change((size, cx) => {
+        if (!size || size.width <= 0 || size.height <= 0) return;
+        const dw = Math.abs(size.width - this.imageStageWidth);
+        const dh = Math.abs(size.height - this.imageStageHeight);
+        if (dw < 0.5 && dh < 0.5) return;
+        this.imageStageWidth = size.width;
+        this.imageStageHeight = size.height;
+        this.clampImagePanInPlace();
+        cx.notify();
+      })
+      .on_mouse_down("left", (e, cx) => {
+        this.previewFocus.focus();
+        cx.stop_propagation();
+        const cur = this.currentImageMetrics();
+        if (!cur.canPan || !e?.position) return;
+        this.imageDragging = true;
+        this.imageDragStartX = e.position.x;
+        this.imageDragStartY = e.position.y;
+        this.imageDragOriginPanX = cur.panX;
+        this.imageDragOriginPanY = cur.panY;
+        cx.notify();
+      })
+      .on_window_mouse_move((e, cx) => {
+        if (!this.imageDragging) return;
+        if (e.pressed_button !== "left") {
+          this.imageDragging = false;
+          cx.notify();
+          return;
+        }
+        const zoom = Number(settings().zoom) || 1;
+        const dx = (e.position.x - this.imageDragStartX) / zoom;
+        const dy = (e.position.y - this.imageDragStartY) / zoom;
+        const cur = this.currentImageMetrics();
+        const clamped = clampPanOffset({
+          panX: this.imageDragOriginPanX + dx,
+          panY: this.imageDragOriginPanY + dy,
+          contentW: cur.renderW,
+          contentH: cur.renderH,
+          viewW: cur.viewW,
+          viewH: cur.viewH
+        });
+        if (clamped.panX !== this.imagePanX || clamped.panY !== this.imagePanY) {
+          this.imagePanX = clamped.panX;
+          this.imagePanY = clamped.panY;
+          cx.notify();
+        }
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        if (!this.imageDragging) return;
+        this.imageDragging = false;
+        cx.notify();
+      })
+      .on_scroll_wheel((e, cx) => {
+        if (!(e?.modifiers?.control || e?.modifiers?.platform)) return;
+        const dy = e?.delta?.y || 0;
+        if (dy === 0) return;
+        cx.stop_propagation();
+        this.stepImageZoom(dy > 0 ? 1 : -1, cx);
+      })
+      .on_key_down(handleImageKeyDown);
+
+    if (m.hasMeasuredViewport) {
+      const leftPx = (m.viewW - m.renderW) / 2 + m.panX;
+      const topPx = (m.viewH - m.renderH) / 2 + m.panY;
+      stage = stage.child(imgBox.absolute().left(leftPx).top(topPx));
+    } else {
+      stage = stage.child(
+        h_flex().size_full().items_center().justify_center().child(imgBox)
+      );
+    }
+    return stage;
+  }
+
   renderBody(t) {
     if (this.isHtml && this.viewMode === "preview") {
       return this.renderHtmlStage(t);
+    }
+    if (this.isImage) {
+      return this.renderImageStage(t);
     }
     if (this.fileError || (this.rawText === null && (this.isMarkdown || this.viewMode === "raw" || !this.isHtml))) {
       return div().p(12).text_color(t.dim).child(this.fileError || "Loading file…");
@@ -2511,6 +3099,28 @@ export default class Files extends View {
         })
       );
       headerControls.push(this.renderPolicyPill(t, narrow, isWindow));
+    }
+    if (this.isImage) {
+      headerControls.push(
+        ...this.renderImageActionControls(t, {
+          includeSplit: isWindow,
+          includeWindow: !isWindow,
+          stopWindowDrag: isWindow
+        })
+      );
+      const metaText = this.formatImageMetaText();
+      if (metaText) {
+        headerControls.push(
+          div()
+            .pl(4)
+            .min_w(0)
+            .max_w(150)
+            .truncate()
+            .text_size(11)
+            .text_color(t.dim)
+            .child(metaText)
+        );
+      }
     }
     if (isWindow) {
       headerControls.push(
@@ -2600,6 +3210,7 @@ export default class Files extends View {
       )
     );
     const showHtmlSubBar = Boolean(this.file && this.isHtml && this.viewMode === "preview");
+    const showImageSubBar = Boolean(this.file && this.isImage);
     const headerPath = this.linkedMarkdownReturn
       ? (this.linkedMarkdownDisplayPath || stripRootPrefix(this.jailRoot || this.repoRoot || this.root, this.rawFilePath) || this.file)
       : this.file
@@ -2682,6 +3293,7 @@ export default class Files extends View {
           .when(showModeToggle, el => el.child(this.renderModeToggle(t, false)))
       )
       .when(showHtmlSubBar, el => el.child(this.renderHtmlSubToolbar(t)))
+      .when(showImageSubBar, el => el.child(this.renderImageSubToolbar(t)))
       .when(!this.file && !this.linkedMarkdownReturn, el =>
         el.child(
           v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
