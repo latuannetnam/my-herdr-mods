@@ -1288,6 +1288,9 @@ export default class Files extends View {
 
   reloadHtmlSession(cx, clearCache = true) {
     if (this.reloadingHtml) return;
+    if (this.isMermaidMarkdown && clearCache) {
+      this.reloadOpenFile(cx, { preserveOnError: true });
+    }
     if (!this.sessionId || !this.daemonClient) {
       this.openHtmlSession(cx);
       return;
@@ -1750,7 +1753,7 @@ export default class Files extends View {
     const displayPath = this.linkedMarkdownReturn
       ? (this.linkedMarkdownDisplayPath || this.file)
       : (this.currentPath || this.file);
-    if (fullPath && (this.rawText === null || this.rawFilePath !== fullPath)) {
+    if (fullPath && (this.isMermaidMarkdown || this.rawText === null || this.rawFilePath !== fullPath)) {
       this.loadRawTextAbsolute(fullPath, cx, displayPath);
     }
     cx.notify();
@@ -1767,9 +1770,11 @@ export default class Files extends View {
   }
 
   activateSimpleMarkdownFallback(cx) {
-    const targetFile = this.file;
+    const targetPath = this.currentPath || this.file;
+    const knownJailRoot = this.jailRoot || this.repoRoot;
+    const fullPath = resolveFullFilePath(this.root, knownJailRoot, this.currentPath, this.file);
     this.detachActiveSession({ forcePause: false });
-    this.currentPath = targetFile || "";
+    this.currentPath = targetPath || "";
     this.currentPathFromDaemon = false;
     this.isMermaid = false;
     this.isMermaidMarkdown = false;
@@ -1777,6 +1782,14 @@ export default class Files extends View {
     this.isMarkdown = true;
     this.htmlError = null;
     this.viewMode = "preview";
+    if (fullPath && cx) {
+      this.reloadOpenFile(cx, {
+        preserveOnError: true,
+        allowMermaidPromote: false,
+        fullPath,
+        displayPath: targetPath
+      });
+    }
     cx.notify();
   }
 
@@ -1856,13 +1869,17 @@ export default class Files extends View {
           } else if (this.isImage) {
             this.loadImageMedia(cx2, { silent: true });
           } else if (this.isMarkdown || this.viewMode === "raw") {
-            const fullPath = this.linkedMarkdownReturn && this.rawFilePath
-              ? this.rawFilePath
-              : resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, this.currentPath, this.file);
-            const displayPath = this.linkedMarkdownReturn
-              ? (this.linkedMarkdownDisplayPath || this.file)
-              : (this.currentPath || this.file);
-            if (fullPath) this.loadRawTextAbsolute(fullPath, cx2, displayPath);
+            if (this.isMermaidMarkdown && this.htmlError) {
+              this.reloadOpenFile(cx2, { preserveOnError: true });
+            } else {
+              const fullPath = this.linkedMarkdownReturn && this.rawFilePath
+                ? this.rawFilePath
+                : resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, this.currentPath, this.file);
+              const displayPath = this.linkedMarkdownReturn
+                ? (this.linkedMarkdownDisplayPath || this.file)
+                : (this.currentPath || this.file);
+              if (fullPath) this.loadRawTextAbsolute(fullPath, cx2, displayPath);
+            }
           }
         }
       } catch {
@@ -2115,6 +2132,8 @@ export default class Files extends View {
               this.reloadHtmlSession(cx2, true);
             } else if (this.on && !fromWatch && this.shouldPreviewBeActive()) {
               this.pollRemoteHtmlStat(cx2);
+            } else if (this.isMermaidMarkdown && this.htmlError) {
+              this.reloadOpenFile(cx2, { preserveOnError: true });
             }
           } else if (this.isImage) {
             this.loadImageMedia(cx2, { silent: true });
@@ -2148,14 +2167,16 @@ export default class Files extends View {
     cx.notify();
   }
 
-  applyFileText(path, text, cx = null) {
+  applyFileText(path, text, cx = null, { allowMermaidPromote = true, preserveOnError = false } = {}) {
     if (text === null) {
+      if (preserveOnError && this.rawText !== null) return false;
       this.code?.release(); this.code = null; this.rawText = null;
       this.fileError = "This file is no longer available";
       return true;
     }
     const bounded = boundFileText(text);
     if (bounded.binary) {
+      if (preserveOnError && this.rawText !== null) return false;
       this.code?.release(); this.code = null; this.rawText = null;
       this.fileError = "Binary file · no text preview";
       return true;
@@ -2176,6 +2197,7 @@ export default class Files extends View {
       syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 }
     });
     if (
+      allowMermaidPromote &&
       this.isMarkdown &&
       !this.isMermaidMarkdown &&
       !this.isHtml &&
@@ -2260,23 +2282,41 @@ export default class Files extends View {
     this.loadRawText(path, cx);
   }
 
-  reloadOpenFile(cx) {
+  reloadOpenFile(cx, { preserveOnError = false, allowMermaidPromote = true, fullPath: overrideFullPath = null, displayPath: overrideDisplayPath = null } = {}) {
     const path = this.file, context = this.context, root = this.root, on = this.on;
     if (!path || !cx) return;
     const isLinkedMd = Boolean(this.linkedMarkdownReturn && this.rawFilePath);
-    const fullPath = isLinkedMd
+    const fullPath = overrideFullPath || (isLinkedMd
       ? this.rawFilePath
       : this.usesHtmlPreview()
         ? resolveFullFilePath(root, this.jailRoot || this.repoRoot, this.currentPath, path)
-        : `${root}/${path}`;
-    const displayPath = isLinkedMd ? (this.linkedMarkdownDisplayPath || path) : (this.currentPath || path);
+        : `${root}/${path}`);
+    const displayPath = overrideDisplayPath || (isLinkedMd ? (this.linkedMarkdownDisplayPath || path) : (this.currentPath || path));
+    const expectedCurrentPath = this.currentPath;
     cx.spawn(async cx2 => {
       try {
         const text = await readTextFile(fullPath, { on });
-        if (this.file !== path || !this.current(context)) return;
-        if (this.applyFileText(displayPath, text, cx2)) cx2.notify();
+        if (this.file !== path || this.currentPath !== expectedCurrentPath || !this.current(context)) return;
+        const wasMermaidMarkdown = this.isMermaidMarkdown;
+        const applied = this.applyFileText(displayPath, text, cx2, { allowMermaidPromote, preserveOnError });
+        if (applied && this.rawText !== null && !this.fileError) {
+          this.rawFilePath = fullPath;
+        }
+        const shouldNotify = applied && (
+          !this.isMermaidMarkdown ||
+          !wasMermaidMarkdown ||
+          this.viewMode !== "preview" ||
+          Boolean(this.htmlError)
+        );
+        if (shouldNotify) cx2.notify();
       } catch {
-        if (this.file === path && this.current(context) && !this.fileError) {
+        if (
+          this.file === path &&
+          this.currentPath === expectedCurrentPath &&
+          this.current(context) &&
+          !this.fileError &&
+          !(preserveOnError && this.rawText !== null)
+        ) {
           this.code?.release(); this.code = null; this.rawText = null;
           this.fileError = "Cannot preview this file (binary, too large, or unreadable)";
           cx2.notify();
