@@ -1,61 +1,91 @@
-# Markdown Files
+# my-files
 
-A drop-in replacement for Herdr's right-hand Files panel that renders `.md`, `.markdown`, and `.mdx` documents natively using GPUI's `TextView.markdown` while preserving a segmented `Preview | Raw` toggle, live file-watcher updates, and clickable relative or external links.
+A drop-in replacement for Herdr's right-hand Files panel that adds native GPUI Markdown rendering (`TextView.markdown`), interactive local and remote HTML/SVG preview backed by a headless Chromium/Edge daemon, and a native PNG/JPEG image viewer with fit, zoom, pan, and transparency checkerboard—plus dual-role expansion into independent split panes and a draggable overlay window.
 
-![Markdown Files](preview.png)
+![my-files](preview.png)
 
-This file is the brief: enough to build Markdown Files from an empty folder. The files next to it are one build of it. If they don't work on your Herdr, or you want it different, build it again from here.
+This file is the brief: enough to build `my-files` from an empty folder. The files next to it are one build of it. If they don't work on your Herdr, or you want it different, build it again from here.
 
 ## What you see
 
-- A rounded card (`radius: 10`, `1px` `border` in `t.border`, `t.background` fill, `13px` text in `t.foreground`) filling the right-hand `files` stack child (`368px` default width, resizable from `280px` to `900px`).
-- **Header bar (`42px` high, `14px` horizontal padding, `1px` bottom border):**
-  - When viewing a file: a `20px` `←` back button on the left (`t.muted`), `"Files"` in semibold, the relative file path truncated on the right (`12px`, `t.dim`), and—for Markdown files—a segmented `Preview | Raw` pill switch (`2px` padding, `6px` radius, `t.surface` frame, active pill in `t.selected` + `t.foreground`, inactive in `t.muted`, `11px` text).
-  - When browsing the tree: `"Files"` on the left and the root folder's basename on the right (`12px`, `t.dim`).
-  - Optional `22×22px` `⇅` header button (rendered only when `mods/file-transfer/mod.json` exists in `appHome()`): opens or focuses **File Transfer** pre-targeted to the current pane's folder (`Local` on the left pane, or remote machine on the right pane).
-- **File tree (`6px` padding, vertical scrollbar):**
-  - `28px` rows indented by `8 + depth * 18` px, `7px` rounded hover highlight (`t.hover`), `12px` chevron icon for folders (`t.dim`), `14px` folder/file icon (`t.muted`), truncated filename, and right-aligned `11px` git status badge (`A` in `t.ansi2`, `D`/`U` in `t.ansi1`, `M` in `t.blocked`).
-- **File viewer (replaces the tree when a file is selected):**
-  - For `.md`, `.markdown`, and `.mdx` files in `Preview` mode: a scrollable container (`14px` padding) holding `TextView.markdown` with selectable text, native headings, code blocks, tables, lists, and clickable links.
-  - For `Raw` mode or any non-Markdown file: a read-only syntax-highlighted `Editor` (`12px` monospace font, ANSI theme syntax tokens).
+- **Sidebar Files panel** (`368px` default width, resizable from `280px` to `900px`, `10px` radius, `1px` border in `t.border`, `t.background` fill, `13px` text in `t.foreground`):
+  - **Header bar (`42px` high, `14px` horizontal padding, `1px` bottom border):** `20px` `←` back button when viewing a file or linked Markdown (`t.muted`), `"Files"` in semibold, truncated relative path or root folder basename on the right (`12px`, `t.dim`), optional `22×22px` `⇅` **File Transfer** handoff button (`t.surface`, `t.border`, `5px` radius, shown only when `mods/file-transfer/mod.json` exists), and a segmented `Preview | Raw` switch (`2px` padding, `6px` radius, `t.surface` frame, active pill `t.selected` + `t.foreground`, inactive `t.muted`, `11px` text) for Markdown and HTML/SVG files.
+  - **File tree (`6px` padding, vertical scrollbar):** `28px` rows indented `8 + depth * 18` px, `7px` hover highlight (`t.hover`), `12px` chevron (`t.dim`), `14px` folder/file icon (`t.muted`), truncated filename, and right-aligned `11px` git status badge (`A` in `t.ansi2`, `D`/`U` in `t.ansi1`, `M` in `t.blocked`).
+  - **HTML/SVG sub-toolbar (`28px` high, `10px` horizontal padding, `3px` gap, `1px` bottom border, `t.background`):** rendered below the `42px` header while previewing `.html`, `.htm`, or `.svg`. Includes history `‹`/`›` (shown once navigation history exists), `↻` reload, `⤢` expand to split pane, `❐` expand to overlay window, `↗` open in external browser, and right-aligned network policy pill (`🔒 Offline [count]` in `t.muted` or `t.blocked` when external requests were blocked; `🌐 Online` in `t.selected` + `t.foreground`). At widths `< 520px`, zoom (`− 100% +`) and theme toggle (`☀`/`☾`) collapse into a `⋯` overflow popup button, and the policy pill shortens to `🔒 [count]` / `🌐`.
+  - **Image sub-toolbar (`28px` high, `10px` horizontal padding, `4px` gap, `1px` bottom border, `t.background`):** rendered below the `42px` header for `.png`, `.jpg`, and `.jpeg`. Holds a segmented `Fit | 100%` switch, `− <pct>% +` zoom controls, `⤢` split pane, `❐` overlay window, `↗` open in OS viewer, and right-aligned truncated metadata (`W×H · size`, `11px`, `t.dim`).
+- **Standalone Split Pane & Overlay Window** (`previewMode: "pane"` or `"window"`, `window` sized to `0.84 × 0.88` with `key: "my-files-preview"`):
+  - Single **`36px` header bar** (`10px` horizontal padding, `6px` gap, `1px` bottom border, `t.background`) with optional `←` return button when viewing a linked `.md` file, breadcrumb (`root › path`, `12px`, `t.muted`), `Preview | Raw` switch (HTML/SVG/Markdown), HTML/SVG or image controls (with `⤢` in overlay window, `❐` in split pane), policy pill or image metadata, and `✕` close button in the overlay window.
+- **Preview & viewer stages:**
+  - **Markdown `Preview`:** scrollable `14px`-padded `TextView.markdown` (selectable text, clickable links).
+  - **Source / `Raw`:** read-only syntax-highlighted `Editor` (`12px` mono, ANSI tokens `t.ansi1`–`t.ansi6`, `t.dim`).
+  - **HTML/SVG `Preview`:** full-bleed stage (`#1e1e1e` dark / `#ffffff` light) rendering daemon-captured PNG/JPEG frames via `image(framePath).size_full()`, reflecting page cursor styles (`pointer`, `text`, `grab`, `grabbing`, `not-allowed`, `crosshair`, `ew-resize`, `ns-resize`). When hibernated at the session cap, a centered `t.popover` badge (`28px` high, `6px` radius, `1px` `t.border`) reads `"Paused (session limit) · Click to resume"`.
+  - **HTML/SVG fallback & error states:** centered card (`max_w(440)`, `14px` padding, `8px` radius, `t.surface`, `1px` `t.border`) offering `View Raw Source` (`t.solid` / `t.solid_foreground`) plus either `Simple HTML Preview` (when no local Edge/Chrome is found, rendering a `26px` banner + `TextView.html` without CSS/JS/SVG) or `Retry`.
+  - **PNG/JPEG viewer:** `t.canvas` backdrop centering the native `image()` over an `8px` checkerboard (`#1a1a1a`/`#262626` dark, `#f0f0f0`/`#dcdcdc` light) painted via `window.paint_path` + `Background.checkerboard` when available. Error cards (`max_w(420)`) offer `Retry`.
+- **Context & overflow popup menu (`kind: "popup"`, `210px` wide, `320px` max height, `6px` padding, `t.popover`, no outer `.border_1()`):** `30px` rows (`6px` radius, `t.hover`) for `Copy`, `Reload`, `Open in Browser`, plus `Zoom` (`− <pct>% +`) and `☀ Light Mode` / `☾ Dark Mode` (inline when narrow or standalone in the `⋯` overflow popup).
 
 ## How it behaves
 
-- Follows the focused terminal pane's live working directory (`panes()[i].cwd`), falling back to the active space's folder (`spaces()[i].folder`), including remote SSH machines (`on: space.machine`).
-- Remembers expanded folders, the open file, and the selected `Preview | Raw` mode per `(space, machine, cwd)` key in memory when switching spaces or tabs.
-- Watches the local root directory with `watchFolder(root)` and polls every `10,000ms`. When an open file changes on disk, `reloadOpenFile` re-reads it in place without resetting scroll or view mode unless the content actually changed.
-- Clicking a `.md` / `.markdown` / `.mdx` file opens it in `Preview` mode by default; switching to `Raw` shows the read-only source editor, and switching back to `Preview` restores rendered Markdown.
-- Clicking a link inside rendered Markdown classifies the target:
-  - `#anchor` or empty links are ignored safely.
-  - `http://`, `https://`, and `mailto:` links open in the system browser (`rundll32 url.dll,FileProtocolHandler` on Windows, `open` on macOS, `xdg-open` on Linux).
-  - Relative workspace links resolve against the current file's directory, normalize `.` and `..` (including percent-encoded slashes), reject paths that escape above the workspace root, and either open the target file (expanding its parent folders) or expand and reveal the target directory in the tree.
-- **Optional File Transfer handoff:** Checks `mods/file-transfer/mod.json` via `readTextFile` in `init()` (guarded by `checking()`) and on `shared("file-transfer.status")` updates. Clicking `⇅` writes `{ side, endpoint, path, ts }` to `shared("file-transfer.launch")`, then focuses the active space's `file-transfer` Tab (`tab.select`) if open or opens the `file-transfer` Overlay Window.
-- Agent status does not alter this panel; it strictly reads the filesystem and git status without writing to files or terminals.
+- **Location & state tracking:** Follows the focused terminal pane's live `cwd` (`panes()[i].cwd`), falling back to `spaces()[i].folder` and supporting remote SSH machines (`on: space.machine`). Per `(space, machine, cwd)` snapshots remember expanded folders, open file, and view state in memory.
+- **File classification (`classifyPreviewKind`):** `.md`/`.markdown`/`.mdx` → Markdown; `.html`/`.htm` → interactive HTML; `.svg` → wrapped standalone SVG in the HTML preview engine; `.png`/`.jpg`/`.jpeg` → native raster image viewer; everything else → read-only syntax-highlighted text.
+- **Markdown preview & links:** Opens in `Preview` by default with `Preview | Raw` toggle. Clicking `#anchor` or empty links is ignored; `http://`, `https://`, and `mailto:` open in the OS browser; relative workspace links resolve `.` and `..` (including percent-encoded slashes), reject traversal above root, and open target files or expand/reveal directories.
+- **Interactive HTML/SVG preview:**
+  - Starts or attaches to a shared loopback Node daemon (`html-preview-daemon.mjs --ensure`) that launches one headless local Chromium-based browser over zero-dependency CDP and serves each session from its own per-session `127.0.0.1:<ephemeral>` jailed asset server (git repo root when inside a repo, otherwise the opened folder).
+  - Forwards left/right clicks, drags (throttled `33ms`, tracked via window mouse move/up so sliders keep dragging outside the stage), hover moves (`80ms`), scroll wheel, and keyboard input; resizes are debounced `120ms`.
+  - Toolbar controls and focused shortcuts: `Ctrl/Cmd+C` copies browser text selection; `Ctrl/Cmd+R` or `F5` reloads clearing cache; `Ctrl/Cmd+=`/`+`, `-`, `0` step/reset zoom across `[50, 75, 90, 100, 110, 125, 150, 175, 200]%`; `Alt+Left`/`Right` navigate history; `Escape` closes the overlay window.
+  - **Offline/Online policy:** Defaults to `🔒 Offline`, blocking external `http(s)`/`ws(s)` requests and incrementing the blocked badge count. Toggling `🌐 Online` allows public external requests and reloads. Loopback and RFC 1918 / IPv6 private/ULA/link-local targets outside the session origin are always blocked even when Online. Clicking `↗` marks the session with an extended `900,000ms` browser grace window and opens the live session URL in the OS browser (still enforcing CSP when Offline).
+  - **Links inside HTML/SVG:** External links open in the OS browser; relative `.md`/`.markdown`/`.mdx` links switch inline to Markdown preview with a `←` return button; relative HTML/SVG links navigate inside the session with `‹`/`›` history.
+  - **Expansion & coexistence:** `⤢` pauses the sidebar session, returns the sidebar to the tree, and runs `pane.split { direction: "right", mod: "my-files", props }` so multiple independent Split Panes coexist and restore across Herdr restarts. `❐` opens/updates the single draggable `my-files-preview` overlay window.
+  - **Lifecycle:** Pauses screencasting when the window is hidden, the tab is inactive, or `Raw` mode is selected; resumes automatically when visible again. Caps active browser tabs at `6` (hibernating the oldest idle session) and closes idle sessions after `300,000ms` (`900,000ms` after `↗`). Closing cleans up frame files.
+- **Native PNG/JPEG viewer:** Fetches remote/WSL images via daemon `/media/fetch` into `appHome()/data/my-files-preview/`, parses PNG `IHDR` and JPEG `SOF0`/`SOF2` dimensions, caches up to `16` files / `64 MiB` LRU, and supports `Fit | 100%`, zoom `[25, 50, 75, 100, 125, 150, 200, 300, 400]%`, `Ctrl`/`Cmd`+Wheel zoom, and clamped left-drag pan.
+- **Auto-reload:** Uses `watchFolder(root)` for local directories (ignoring writes inside `data/my-files-preview/`) and polls every `10,000ms` for remote files and standalone images.
+- **Optional File Transfer handoff:** Checks `mods/file-transfer/mod.json` via `readTextFile` and `shared("file-transfer.status")`. Clicking `⇅` writes `{ side, endpoint, path, ts }` to `shared("file-transfer.launch")` and focuses the active space's `file-transfer` tab or opens its overlay window.
 
 ## Built from
 
-- **One mod**, `mods/my-files/`, with `main.js`, `helpers.js`, `helpers.test.js`, `mod.json` (`{ "place": "none" }`), and four `1.5px`-stroke SVG icons (`folder.svg`, `file.svg`, `chevron-right.svg`, `chevron-down.svg`).
-- **Layout integration:** Clones the person's layout (or updates the `"id": "files"` block inside `panel-body`) so `"content": { "mod": "my-files" }` replaces `"mod": "files"`.
-- **GPUI components:** `View`, `div`, `svg` from `"gpui-kit"`, and `v_flex`, `h_flex`, `Editor`, `EditorState`, `TextView` (`TextView.markdown(id, markdown).selectable(true).on_link_click(...)`) from `"gpui-base"`.
-- **Herdr APIs:** `spaces()`, `panes()`, `focused()`, `exec()`, `readTextFile()`, `watchFolder()`, `theme()`, `settings()`, and `window()`.
-- **External commands:**
-  - Directory listing: `powershell -NoProfile -Command ... Get-ChildItem ... ConvertTo-Json` on Windows (handling spaces, apostrophes, Unicode filenames, and symlink/reparse targets) or `sh -c` null-delimited globbing on macOS/Linux/remote POSIX hosts.
-  - Git status markers: `git rev-parse --show-toplevel` and `git --no-optional-locks -c core.fsmonitor=false status --porcelain=v1 -z --no-renames --untracked-files=all`.
-  - External link launching: `rundll32`, `open`, or `xdg-open`.
+- **Single dual-role mod**, `mods/my-files/`:
+  - `main.js` — `View` handling all roles via `props()`: sidebar (`previewMode` unset), split pane (`previewMode: "pane"`), overlay window (`previewMode: "window"`), and popup menu (`previewMenu: true`, `menuKind: "context" | "overflow"`).
+  - `mod.json` — `{ "place": "none", "cloned_from": { "name": "files", "version": "0.1.14" } }`.
+  - `helpers.js` — pure classification, zoom/pan/pointer mapping, path normalization, offline/private-host policy, CSP builder, PNG/JPEG dimension parser, frame/media eviction, breadcrumb, and shortcut helpers (zero `"herdr"` / `"gpui-kit"` imports).
+  - `html-client.js` — Bearer-authenticated loopback HTTP client (`createHtmlPreviewClient`) calling `/health`, `/session/open`, `/session/:id/{resize,mouse,wheel,key,copy,zoom,theme,navigate,policy,reload,pause,resume,next-frame,stat,mark-external-browser,close}`, `/media/fetch`, and `/shutdown`.
+  - `html-preview-daemon.mjs` — loopback Node daemon (`--ensure <lockfile> --frames-dir <dir>`), lockfile lifecycle, 6-session hibernation, rolling 3-frame atomic writes (`s<id>-f<seq>.png|jpg`), idle watchdog, and clean shutdown.
+  - `asset-store.mjs` — per-session jailed HTTP asset server, symlink/traversal containment, WSL2 case-sensitive containment, SVG wrapper, remote POSIX `hc exec` proxy (`maxRemoteConcurrency: 4`, `32 MiB` RAM cache, `16 MiB` per-asset cap), and atomic `fetchMediaToDisk`.
+  - `cdp-client.mjs` — zero-dependency Chrome DevTools Protocol WebSocket client (native or `node:net` loopback fallback), browser binary discovery (`HERDR_HTML_BROWSER` override, Edge/Chrome/Chromium candidates), headless process-tree management, request interception, popup closing, and OOPIF Fetch attach.
+  - `helpers.test.js` & `html-daemon.test.js` — Node unit and integration tests (`node --test`).
+  - Icons: `folder.svg`, `file.svg`, `chevron-right.svg`, `chevron-down.svg`.
+- **Layout integration:** Clone your layout and point the `files` block to `"content": { "mod": "my-files" }`.
+- **GPUI / `gpui-base` components:** `View`, `div`, `svg`, `image`, `Background.checkerboard`, `PathBuilder.fill`, `v_flex`, `h_flex`, `Editor`, `EditorState`, `TextView.markdown`, `TextView.html`.
+- **Herdr APIs:** `spaces`, `panes`, `focused`, `exec`, `readTextFile`, `watchFolder`, `theme`, `settings`, `window`, `appHome`, `checking`, `shared`, `setShared`, `openOverlay`, `closeOverlay`, `props`, `run`.
+- **External commands executed:**
+  - `powershell -NoProfile -Command ... Get-ChildItem ...` (Windows) or `sh -c ...` (macOS/Linux/remote POSIX) for directory listing.
+  - `git rev-parse --show-toplevel` and `git --no-optional-locks -c core.fsmonitor=false status --porcelain=v1 -z --no-renames --untracked-files=all` for git markers and jail-root discovery.
+  - `node html-preview-daemon.mjs --ensure ...` to start or reuse the local preview daemon.
+  - Local headless Chromium browser (`msedge.exe` / `chrome.exe` / `microsoft-edge` / `google-chrome` / `chromium` / `chromium-browser`, or `HERDR_HTML_BROWSER`).
+  - `hc exec --on <machine> -- sh -c ...` to stat and read files from remote POSIX hosts (using `python3` or pure-POSIX fallback with base64 framing).
+  - `rundll32 url.dll,FileProtocolHandler` (Windows), `open` (macOS), or `xdg-open` (Linux) when clicking external links or `↗`.
 
 ## Watch out
 
-- Never edit Herdr's shipped `mods/files` or `layouts/main.json`; clone the layout first (`herdr-app do layout.clone '{"name":"main","as":"main-md"}'`) and point the cloned layout's `files` block to `"my-files"`.
-- Binary files (containing null bytes `\0` in the first `8,192` characters) must be rejected before creating `EditorState` or `TextView.markdown`, showing `"Binary file · no text preview"`.
-- Large files must be capped at `400,000` characters (`boundFileText`) with a truncation notice so GPUI text layout never stalls the UI thread.
-- Directory listings are bounded to `500` entries per folder and `5,000` total entries (`depth <= 40`).
-- When probing whether a relative link points to a folder (`probeFolderTarget`), if loading that folder fails or yields no entries, roll back any parent folders added to `this.folders` so broken links never leave ghost entries in the tree.
-- Disclose to the user before installing that this mod runs `powershell`/`sh` to list directories, `git` to read file status, `readTextFile` to preview files, and `rundll32`/`open`/`xdg-open` when clicking external URLs.
+- **External-process, network & filesystem disclosure (tell users before installing):**
+  - Spawns a local background `node` HTTP daemon on `127.0.0.1` authenticated with a random Bearer token stored in `appHome()/data/my-files-preview-daemon.json`, plus one loopback HTTP asset server per active HTML/SVG session.
+  - Spawns a local headless Microsoft Edge / Google Chrome / Chromium process with a temporary user-data directory (deleted on close) and sRGB flags.
+  - When previewing files on a remote POSIX SSH host, runs `hc exec --on <machine>` (up to `4` concurrent calls) and caches bytes in RAM (`32 MiB`) and raster media on disk (`appHome()/data/my-files-preview/`, LRU capped at `16` files / `64 MiB`).
+  - Writes rolling PNG/JPEG screencast frames (`3` newest per session) under `appHome()/data/my-files-preview/` and cleans them up on session close/shutdown.
+  - Only makes outbound internet requests when the user explicitly toggles `🌐 Online` or clicks an external link; loopback and RFC 1918 / IPv6 private hosts outside the session origin remain blocked even when Online.
+  - Launches `rundll32`/`open`/`xdg-open` for external URLs or `↗`, `powershell`/`sh` for directory listing, and `git` for status badges and repo jail detection.
+- **Platform & environment limits:**
+  - Remote **Windows** host HTML/SVG/image preview is unsupported in v1 (surfaces a clear error banner with `View Raw Source`).
+  - If no local Edge/Chrome/Chromium binary exists (and `HERDR_HTML_BROWSER` is unset), interactive preview falls back to a banner offering `View Raw Source` or `Simple HTML Preview` (`TextView.html`, no CSS/JS/SVG).
+  - Never edit Herdr's shipped `mods/files` or `layouts/main.json`; clone first (`herdr-app do layout.clone '{"name":"main","as":"main-md"}'`).
+  - Never put `.size_full()` on a `kind: "popup"` root or `.flex_1().min_h(0)` inside it; keep popup menus intrinsically sized (`.w_full().max_h(320).overflow_y_scrollbar()` without an outer `.border_1()`).
+  - Tree bounds: `500` entries/folder, `5,000` total, `depth <= 40`. Text/Raw bounds: `400,000` chars; binary files with `\0` are rejected. Daemon control body limit: `2 MiB`. Per-asset limit: `16 MiB`. Active browser session cap: `6`.
+  - Cold headless browser launch takes a few seconds before the first frame appears. On Windows, verify `watchFolder` reload behavior for sub-assets referenced by query-string or sidecar `.js` files; clicking `↻` or pressing `Ctrl+R` always clears cache and reloads immediately.
 
 ## Done when
 
-- `node --test mods/my-files/helpers.test.js` passes all 5 unit tests (extension detection, binary/400k bounding, link classification & percent-encoded traversal blocking, and folder probe rollback).
-- `herdr-app check mods/my-files` exits `0`.
-- Opening the Files panel and clicking a `.md` file renders formatted Markdown in `Preview` mode and switches cleanly to syntax-highlighted source in `Raw` mode.
-- Clicking a relative file or directory link inside a Markdown preview navigates to that file or expands that folder in the tree; paths escaping `..` above the workspace root do nothing.
-- Modifying the open `.md` file on disk updates the preview automatically without manual refresh.
+- `node --test ./my-files/mods/my-files/helpers.test.js ./my-files/mods/my-files/html-daemon.test.js` passes (run on Windows `node.exe` too so real Edge/Chrome headless integration tests execute instead of skipping).
+- `herdr-app check <mod-folder>` prints `check passed` and exits `0` (run from native Windows PowerShell/CMD on Windows, not headless WSL2 interop if your environment blocks it).
+- `herdr-app status` reports zero `my-files` or layout errors.
+- Markdown files render in `Preview`, toggle cleanly to `Raw`, follow relative/external links safely, and roll back failed folder probes.
+- Interactive HTML and standalone SVG files render in the `368px` sidebar (Option A 2-row toolbar, `⋯` overflow below `520px`, crisp diacritics and SVG), expand to independent `⤢` split panes (single `36px` toolbar, restore across restart) and the `❐` overlay window (`Esc` closes), support clicks/slider drags/text copy/zoom/theme/right-click menu, enforce `🔒 Offline` blocking and `🌐 Online` toggle, and respect `↗` CSP grace.
+- Standalone `.png`/`.jpg`/`.jpeg` files open in the native viewer with `Fit | 100%`, `Ctrl/Cmd`+Wheel zoom, left-drag pan, and transparency checkerboard.
+- Closing preview sessions and letting the daemon shut down leaves zero stale frame files under `appHome()/data/my-files-preview/`, removes the daemon lockfile, and leaves no orphaned Node or headless browser processes.
