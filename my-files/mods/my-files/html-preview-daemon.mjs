@@ -223,7 +223,7 @@ export async function startPreviewDaemon({
   idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   browserGraceMs = DEFAULT_BROWSER_GRACE_MS,
   maxActiveSessions = DEFAULT_MAX_ACTIVE_SESSIONS,
-  frameKeepCount = 5,
+  frameKeepCount = 16,
   browserController: customBrowserController,
   hcExecImpl = null,
   env = process.env,
@@ -261,6 +261,12 @@ export async function startPreviewDaemon({
   const withLifecycleLock = (fn) => {
     const run = lifecycleChain.then(fn, fn);
     lifecycleChain = run.catch(() => {});
+    return run;
+  };
+
+  const enqueueSessionInput = (session, fn) => {
+    const run = session.inputChain.then(fn, fn);
+    session.inputChain = run.catch(() => {});
     return run;
   };
 
@@ -714,7 +720,8 @@ export async function startPreviewDaemon({
         metaDirty: false,
         suppressMetaHistoryPush: false,
         waiters: new Set(),
-        frameWriteChain: Promise.resolve()
+        frameWriteChain: Promise.resolve(),
+        inputChain: Promise.resolve()
       };
 
       assetServer._server?.on("request", () => {
@@ -987,35 +994,45 @@ export async function startPreviewDaemon({
         }
 
         if (method === "POST" && action === "mouse") {
-          if (session.hibernated) {
-            await withLifecycleLock(() => reviveSessionIfNeeded(session, session.currentPath));
-          }
-          if (session.pageSession) {
-            const resMouse = await session.pageSession.dispatchMouse(body);
-            if (resMouse?.cursor) session.cursor = resMouse.cursor;
-          }
-          writeJson(res, 200, { ok: true, cursor: session.cursor });
+          const result = await enqueueSessionInput(session, async () => {
+            if (session.closed) throw makeHttpError(404, `Session not found: ${sessionId}`);
+            if (session.hibernated) {
+              await withLifecycleLock(() => reviveSessionIfNeeded(session, session.currentPath));
+            }
+            if (session.pageSession) {
+              const resMouse = await session.pageSession.dispatchMouse(body);
+              if (resMouse?.cursor) session.cursor = resMouse.cursor;
+            }
+            return { ok: true, cursor: session.cursor };
+          });
+          writeJson(res, 200, result);
           return;
         }
 
         if (method === "POST" && action === "wheel") {
-          if (session.hibernated) {
-            await withLifecycleLock(() => reviveSessionIfNeeded(session, session.currentPath));
-          }
-          if (session.pageSession) {
-            await session.pageSession.dispatchWheel(body);
-          }
+          await enqueueSessionInput(session, async () => {
+            if (session.closed) throw makeHttpError(404, `Session not found: ${sessionId}`);
+            if (session.hibernated) {
+              await withLifecycleLock(() => reviveSessionIfNeeded(session, session.currentPath));
+            }
+            if (session.pageSession) {
+              await session.pageSession.dispatchWheel(body);
+            }
+          });
           writeJson(res, 200, { ok: true });
           return;
         }
 
         if (method === "POST" && action === "key") {
-          if (session.hibernated) {
-            await withLifecycleLock(() => reviveSessionIfNeeded(session, session.currentPath));
-          }
-          if (session.pageSession) {
-            await session.pageSession.dispatchKey(body);
-          }
+          await enqueueSessionInput(session, async () => {
+            if (session.closed) throw makeHttpError(404, `Session not found: ${sessionId}`);
+            if (session.hibernated) {
+              await withLifecycleLock(() => reviveSessionIfNeeded(session, session.currentPath));
+            }
+            if (session.pageSession) {
+              await session.pageSession.dispatchKey(body);
+            }
+          });
           writeJson(res, 200, { ok: true });
           return;
         }

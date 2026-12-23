@@ -30,6 +30,8 @@ import {
   stepZoom,
   clampZoom,
   clampPanOffset,
+  createMouseInputQueue,
+  updateFrameLayerStack,
   computeFitScale,
   HTML_ZOOM_STEPS,
   IMAGE_ZOOM_STEPS,
@@ -49,7 +51,6 @@ import { createHtmlPreviewClient } from "./html-client.js";
 
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const PER_FOLDER = 500, TOTAL = 5000;
-const DRAG_THROTTLE_MS = 33;
 const HOVER_THROTTLE_MS = 80;
 const RESIZE_DEBOUNCE_MS = 120;
 const POLL_TIMEOUT_MS = 20000;
@@ -432,6 +433,7 @@ export default class Files extends View {
     this.browserSessionIds = new Set();
     this.previewUrl = null;
     this.framePath = null;
+    this.frameLayerState = null;
     this.frameLayers = [];
     this.frameSeq = 0;
     this.frameWidth = 0;
@@ -468,7 +470,8 @@ export default class Files extends View {
     this.lastVisibilityActive = false;
     this.resizeTimer = null;
     this.dragging = false;
-    this.lastDragSentAt = 0;
+    this.mouseQueue = createMouseInputQueue();
+    this.flushingMouse = false;
     this.lastHoverSentAt = 0;
     this.pendingWheelX = 0;
     this.pendingWheelY = 0;
@@ -526,6 +529,7 @@ export default class Files extends View {
 
   async close(cx) {
     this.closing = true;
+    this.mouseQueue.clear();
     this.imageGen += 1;
     this.stopLongPoll();
     if (this.resizeTimer) {
@@ -697,6 +701,7 @@ export default class Files extends View {
     this.reloadingHtml = false;
     this.previewUrl = null;
     this.framePath = null;
+    this.frameLayerState = null;
     this.frameLayers = [];
     this.frameSeq = 0;
     this.frameWidth = 0;
@@ -718,6 +723,7 @@ export default class Files extends View {
     this.linkedMarkdownReturn = null;
     this.linkedMarkdownDisplayPath = "";
     this.dragging = false;
+    this.mouseQueue.clear();
     this.pendingWheelX = 0;
     this.pendingWheelY = 0;
     if (oldSessionId) {
@@ -727,6 +733,8 @@ export default class Files extends View {
 
   pauseHtmlSession(cx) {
     this.stopLongPoll();
+    this.mouseQueue.clear();
+    this.dragging = false;
     if (!this.sessionId || !this.daemonClient) return;
     if (this.sessionPaused) return;
     this.sessionPaused = true;
@@ -778,11 +786,8 @@ export default class Files extends View {
 
   pushFrameLayer(path) {
     if (typeof path !== "string" || !path) return;
-    const prev = Array.isArray(this.frameLayers) ? this.frameLayers : [];
-    if (prev.length > 0 && prev[prev.length - 1] === path) return;
-    const next = prev.filter(p => p !== path);
-    next.push(path);
-    this.frameLayers = next.slice(-3);
+    this.frameLayerState = updateFrameLayerStack(this.frameLayerState, path, Date.now());
+    this.frameLayers = this.frameLayerState.layers;
   }
 
   applyFramePayload(res) {
@@ -874,6 +879,7 @@ export default class Files extends View {
     this.sessionPaused = false;
     this.sessionHibernated = false;
     this.framePath = null;
+    this.frameLayerState = null;
     this.frameLayers = [];
 
     const root = this.root;
@@ -949,6 +955,7 @@ export default class Files extends View {
         this.lastSentDpr = dpr;
         this.frameSeq = typeof res.seq === "number" ? res.seq : 0;
         this.framePath = res.framePath || null;
+        this.frameLayerState = null;
         this.frameLayers = [];
         if (this.framePath) this.pushFrameLayer(this.framePath);
         this.frameWidth = res.width || width;
@@ -1095,6 +1102,8 @@ export default class Files extends View {
   returnFromLinkedMarkdown(cx) {
     const ret = this.linkedMarkdownReturn;
     if (!ret) return;
+    this.dragging = false;
+    this.mouseQueue.clear();
     this.linkedMarkdownReturn = null;
     this.linkedMarkdownDisplayPath = "";
     this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.fileError = null;
@@ -1133,23 +1142,40 @@ export default class Files extends View {
 
   sendMouse(payload, cx, updateCursor = false) {
     if (!this.sessionId || !this.daemonClient) return;
+    this.mouseQueue.enqueue(payload, updateCursor);
+    this.pumpMouseQueue(cx);
+  }
+
+  pumpMouseQueue(cx) {
+    if (this.flushingMouse || !this.sessionId || !this.daemonClient || this.closing) return;
+    if (this.mouseQueue.length === 0) return;
+    this.flushingMouse = true;
     const sessionId = this.sessionId;
     const client = this.daemonClient;
     cx.spawn(async cx2 => {
       try {
-        const res = await client.mouse(sessionId, payload);
-        if (this.sessionId !== sessionId) return;
-        if (this.sessionHibernated) {
-          this.sessionHibernated = false;
-          this.sessionPaused = false;
-          if (this.shouldPreviewBeActive()) this.startLongPoll(cx2);
-        }
-        if (updateCursor && typeof res?.cursor === "string" && res.cursor !== this.cursor) {
-          this.cursor = res.cursor;
-          cx2.notify();
+        while (this.sessionId === sessionId && !this.closing) {
+          const item = this.mouseQueue.shift();
+          if (!item) break;
+          const res = await client.mouse(sessionId, item.payload);
+          if (this.sessionId !== sessionId) break;
+          if (this.sessionHibernated) {
+            this.sessionHibernated = false;
+            this.sessionPaused = false;
+            if (this.shouldPreviewBeActive()) this.startLongPoll(cx2);
+          }
+          if (item.updateCursor && typeof res?.cursor === "string" && res.cursor !== this.cursor) {
+            this.cursor = res.cursor;
+            cx2.notify();
+          }
         }
       } catch {
         // Ignore transient input errors
+      } finally {
+        this.flushingMouse = false;
+        if (this.sessionId === sessionId && !this.closing && this.mouseQueue.length > 0) {
+          this.pumpMouseQueue(cx2);
+        }
       }
     });
   }
@@ -1882,6 +1908,7 @@ export default class Files extends View {
           sessionHibernated: this.sessionHibernated,
           previewUrl: this.previewUrl,
           framePath: this.framePath,
+          frameLayerState: this.frameLayerState,
           frameLayers: [...(this.frameLayers || [])],
           frameSeq: this.frameSeq,
           frameWidth: this.frameWidth,
@@ -1934,20 +1961,22 @@ export default class Files extends View {
       this.error = null;
       this.limited = false;
       this.loading = false;
-      this.linkedMarkdownReturn = null;
+      this.dragging = false;
+    this.mouseQueue.clear();
+    this.linkedMarkdownReturn = null;
       this.linkedMarkdownDisplayPath = "";
       this.sessionGen += 1;
       this.stopLongPoll();
       this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.rawLoading = false; this.fileError = null;
       this.sessionId = null; this.openingHtml = false; this.resumingSession = false; this.sessionPaused = false;
       this.sessionHibernated = false; this.openedInBrowser = false; this.reloadingHtml = false;
-      this.previewUrl = null; this.framePath = null; this.frameLayers = []; this.frameSeq = 0; this.frameWidth = 0; this.frameHeight = 0;
+      this.previewUrl = null; this.framePath = null; this.frameLayerState = null; this.frameLayers = []; this.frameSeq = 0; this.frameWidth = 0; this.frameHeight = 0;
       this.currentPath = ""; this.currentPathFromDaemon = false; this.pageTitle = ""; this.cursor = "default";
       this.blockedExternal = 0; this.canGoBack = false; this.canGoForward = false;
       this.allowExternal = false; this.colorScheme = "light"; this.zoomPercent = 100;
       this.lastSentCssW = 0; this.lastSentCssH = 0; this.lastSentDpr = 0;
       this.htmlError = null; this.fallbackSimpleHtml = false; this.simpleHtmlText = null;
-      this.dragging = false; this.pendingWheelX = 0; this.pendingWheelY = 0;
+      this.dragging = false; this.mouseQueue.clear(); this.pendingWheelX = 0; this.pendingWheelY = 0;
       this.resetImageState();
       this.imageStageWidth = 0; this.imageStageHeight = 0;
       this.file = null; this.isMarkdown = false; this.isHtml = false; this.isImage = false;
@@ -1978,6 +2007,7 @@ export default class Files extends View {
           this.sessionHibernated = Boolean(saved.sessionHibernated);
           this.previewUrl = saved.previewUrl || null;
           this.framePath = saved.framePath || null;
+          this.frameLayerState = saved.frameLayerState || null;
           this.frameLayers = Array.isArray(saved.frameLayers) ? [...saved.frameLayers] : (this.framePath ? [this.framePath] : []);
           this.frameSeq = saved.frameSeq || 0;
           this.frameWidth = saved.frameWidth || 0;
@@ -2140,6 +2170,8 @@ export default class Files extends View {
     } else if (!path) {
       this.detachActiveSession({ forcePause: keepPaused });
     }
+    this.dragging = false;
+    this.mouseQueue.clear();
     this.linkedMarkdownReturn = null;
     this.linkedMarkdownDisplayPath = "";
     this.resetImageState();
@@ -2641,7 +2673,6 @@ export default class Files extends View {
         const pos = this.mapEventToCss(e);
         if (!pos) return;
         this.dragging = true;
-        this.lastDragSentAt = Date.now();
         this.sendMouse({
           type: "down",
           button: "left",
@@ -2669,9 +2700,6 @@ export default class Files extends View {
           }, cx, true);
           return;
         }
-        const now = Date.now();
-        if (now - this.lastDragSentAt < DRAG_THROTTLE_MS) return;
-        this.lastDragSentAt = now;
         this.sendMouse({
           type: "move",
           button: "left",
@@ -2679,7 +2707,8 @@ export default class Files extends View {
           x: pos.x,
           y: pos.y,
           clickCount: 1,
-          modifiers: encodeCdpModifiers(e.modifiers)
+          modifiers: encodeCdpModifiers(e.modifiers),
+          queryCursor: false
         }, cx, false);
       })
       .on_window_mouse_up("left", (e, cx) => {

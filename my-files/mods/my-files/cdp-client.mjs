@@ -20,6 +20,8 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 10000;
 const DEFAULT_LOAD_TIMEOUT_MS = 8000;
 const DEFAULT_SETTLE_DELAY_MS = 120;
 const DEFAULT_CURSOR_THROTTLE_MS = 60;
+const DEFAULT_MIN_SCREENCAST_INTERVAL_MS = 33;
+const DEFAULT_POST_LOSSLESS_SUPPRESS_MS = 150;
 const DEFAULT_EXIT_TIMEOUT_MS = 4000;
 const DEFAULT_RM_RETRIES = 5;
 const DEFAULT_RM_RETRY_DELAY_MS = 150;
@@ -878,6 +880,8 @@ export class PageSession {
     frameDir = null,
     settleDelayMs = DEFAULT_SETTLE_DELAY_MS,
     cursorThrottleMs = DEFAULT_CURSOR_THROTTLE_MS,
+    minScreencastIntervalMs = DEFAULT_MIN_SCREENCAST_INTERVAL_MS,
+    postLosslessSuppressMs = DEFAULT_POST_LOSSLESS_SUPPRESS_MS,
     loadTimeoutMs = DEFAULT_LOAD_TIMEOUT_MS,
     onFrame,
     onMeta,
@@ -900,6 +904,8 @@ export class PageSession {
     this._frameDir = frameDir;
     this._settleDelayMs = settleDelayMs;
     this._cursorThrottleMs = cursorThrottleMs;
+    this._minScreencastIntervalMs = Math.max(0, Number(minScreencastIntervalMs) || 0);
+    this._postLosslessSuppressMs = Math.max(0, Number(postLosslessSuppressMs) || 0);
     this._loadTimeoutMs = loadTimeoutMs;
 
     this._onFrame = onFrame;
@@ -914,6 +920,11 @@ export class PageSession {
     this._paused = false;
     this._closed = false;
     this._settleTimer = null;
+    this._draggingButtons = 0;
+    this._capturingLossless = false;
+    this._suppressScreencastUntil = 0;
+    this._lastScreencastEmitAt = 0;
+    this._ackTimers = new Set();
     this._lastFastHash = null;
     this._lastLosslessHash = null;
     this._lastEmittedQuality = null;
@@ -1385,8 +1396,35 @@ export class PageSession {
     }
   }
 
+  _clearAckTimers() {
+    for (const entry of [...this._ackTimers]) {
+      clearTimeout(entry.timer);
+      entry.resolve();
+    }
+    this._ackTimers.clear();
+  }
+
+  _clearPostLosslessSuppress() {
+    this._suppressScreencastUntil = 0;
+  }
+
+  _waitAckDelay(ms) {
+    if (!ms || ms <= 0 || this._paused || this._closed) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const entry = { timer: null, resolve };
+      entry.timer = setTimeout(() => {
+        this._ackTimers.delete(entry);
+        resolve();
+      }, ms);
+      entry.timer.unref?.();
+      this._ackTimers.add(entry);
+    });
+  }
+
   _scheduleSettleCapture() {
-    if (this._paused || this._closed) return;
+    if (this._paused || this._closed || this._draggingButtons > 0) return;
     const epoch = this._stateEpoch;
     this._clearSettleTimer();
     this._settleTimer = setTimeout(() => {
@@ -1396,26 +1434,51 @@ export class PageSession {
   }
 
   async _handleScreencastFrame(params) {
-    if (params?.sessionId !== undefined) {
-      this._send("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
+    const ack = () => {
+      if (params?.sessionId !== undefined) {
+        this._send("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
+      }
+    };
+    if (this._paused || this._closed || typeof params?.data !== "string") {
+      ack();
+      return;
     }
-    if (this._paused || this._closed || typeof params?.data !== "string") return;
 
     const epoch = this._stateEpoch;
     const data = Buffer.from(params.data, "base64");
     const fastHash = crypto.createHash("sha1").update(data).digest("hex");
     if (fastHash === this._lastFastHash) {
+      ack();
+      return;
+    }
+    // Suppress the spurious 1x compositor echo emitted right after a lossless 2x capture.
+    if (
+      this._capturingLossless ||
+      (this._lastEmittedQuality === "lossless" && Date.now() < this._suppressScreencastUntil)
+    ) {
+      this._lastFastHash = fastHash;
+      ack();
       return;
     }
     this._lastFastHash = fastHash;
     await this._emitFrame({ data, ext: "jpg", quality: "fast", expectedEpoch: epoch });
-    if (!this._paused && !this._closed && epoch === this._stateEpoch) {
+    if (!this._paused && !this._closed && epoch === this._stateEpoch && this._draggingButtons === 0) {
       this._scheduleSettleCapture();
     }
+    if (this._minScreencastIntervalMs > 0 && !this._paused && !this._closed) {
+      const remaining = this._minScreencastIntervalMs - (Date.now() - this._lastScreencastEmitAt);
+      if (remaining > 0) {
+        await this._waitAckDelay(remaining);
+      }
+    }
+    this._lastScreencastEmitAt = Date.now();
+    ack();
   }
 
   async navigate(url) {
     this._resetBlocked();
+    this._draggingButtons = 0;
+    this._clearPostLosslessSuppress();
     this._resetFrameDedup();
     const waiter = this._createLoadWaiter();
     try {
@@ -1437,6 +1500,8 @@ export class PageSession {
 
   async reload() {
     this._resetBlocked();
+    this._draggingButtons = 0;
+    this._clearPostLosslessSuppress();
     this._resetFrameDedup();
     const waiter = this._createLoadWaiter();
     try {
@@ -1454,6 +1519,8 @@ export class PageSession {
   }
 
   async historyMove(action) {
+    this._draggingButtons = 0;
+    this._clearPostLosslessSuppress();
     this._resetFrameDedup();
     const history = await this._send("Page.getNavigationHistory");
     const { entries, currentIndex, canGoBack, canGoForward } = computeHistoryFlags(history);
@@ -1496,6 +1563,8 @@ export class PageSession {
       this._dpr = Math.min(2, Math.max(1, dpr));
     }
     await this._applyViewport();
+    this._draggingButtons = 0;
+    this._clearPostLosslessSuppress();
     this._resetFrameDedup();
     if (!this._paused) {
       await this._stopScreencast();
@@ -1525,8 +1594,10 @@ export class PageSession {
     x = 0,
     y = 0,
     clickCount = 1,
-    modifiers = 0
+    modifiers = 0,
+    queryCursor
   } = {}) {
+    this._clearPostLosslessSuppress();
     const cdpType = type === "down"
       ? "mousePressed"
       : type === "up"
@@ -1536,15 +1607,25 @@ export class PageSession {
       ? (type === "move" ? "none" : "left")
       : button;
     const safeButton = MOUSE_BUTTONS.has(resolvedButton) ? resolvedButton : "none";
+    const safeButtons = Number.isFinite(buttons) ? buttons : 0;
     const safeX = Number.isFinite(x) ? Math.max(0, x) : 0;
     const safeY = Number.isFinite(y) ? Math.max(0, y) : 0;
+
+    if (type === "down" || type === "move") {
+      this._draggingButtons = safeButtons;
+      if (this._draggingButtons > 0) {
+        this._clearSettleTimer();
+      }
+    } else if (type === "up") {
+      this._draggingButtons = 0;
+    }
 
     await this._send("Input.dispatchMouseEvent", {
       type: cdpType,
       x: safeX,
       y: safeY,
       button: safeButton,
-      buttons: Number.isFinite(buttons) ? buttons : 0,
+      buttons: safeButtons,
       clickCount: Number.isFinite(clickCount) ? clickCount : 1,
       modifiers: Number.isFinite(modifiers) ? modifiers : 0
     });
@@ -1553,15 +1634,19 @@ export class PageSession {
       this._scheduleSettleCapture();
     }
 
-    const now = Date.now();
-    if (type !== "move" || now - this._lastCursorAt >= this._cursorThrottleMs) {
-      this._lastCursorAt = now;
-      await this._queryCursor(safeX, safeY);
+    const shouldSkipCursor = queryCursor === false || (type === "move" && safeButtons > 0);
+    if (!shouldSkipCursor) {
+      const now = Date.now();
+      if (type !== "move" || now - this._lastCursorAt >= this._cursorThrottleMs) {
+        this._lastCursorAt = now;
+        await this._queryCursor(safeX, safeY);
+      }
     }
     return { cursor: this._cursor };
   }
 
   async dispatchWheel({ x = 0, y = 0, deltaX = 0, deltaY = 0, modifiers = 0 } = {}) {
+    this._clearPostLosslessSuppress();
     await this._send("Input.dispatchMouseEvent", {
       type: "mouseWheel",
       x: Number.isFinite(x) ? Math.max(0, x) : 0,
@@ -1574,6 +1659,7 @@ export class PageSession {
   }
 
   async dispatchKey({ type = "down", key = "", code = "", text = "", modifiers = 0 } = {}) {
+    this._clearPostLosslessSuppress();
     const hasText = type === "down" && typeof text === "string" && text.length > 0;
     const cdpType = type === "up" ? "keyUp" : (hasText ? "keyDown" : "rawKeyDown");
     const params = {
@@ -1616,6 +1702,7 @@ export class PageSession {
   async setColorScheme(colorScheme) {
     this._colorScheme = colorScheme === "dark" ? "dark" : "light";
     await this._applyColorScheme();
+    this._clearPostLosslessSuppress();
     this._resetFrameDedup();
     if (!this._paused) {
       await this.captureLosslessPng().catch(() => {});
@@ -1626,6 +1713,7 @@ export class PageSession {
     this._zoomPercent = clampZoom(zoomPercent, HTML_ZOOM_STEPS);
     await this._installZoomScript();
     await this._applyZoomToCurrentDoc();
+    this._clearPostLosslessSuppress();
     this._resetFrameDedup();
     if (!this._paused) {
       await this.captureLosslessPng().catch(() => {});
@@ -1637,7 +1725,13 @@ export class PageSession {
     if (this._closed || this._paused || expectedEpoch !== this._stateEpoch) {
       return Buffer.alloc(0);
     }
-    const res = await this._send("Page.captureScreenshot", { format: "png" });
+    this._capturingLossless = true;
+    let res;
+    try {
+      res = await this._send("Page.captureScreenshot", { format: "png" });
+    } finally {
+      this._capturingLossless = false;
+    }
     if (this._closed || this._paused || expectedEpoch !== this._stateEpoch) {
       return Buffer.alloc(0);
     }
@@ -1647,6 +1741,9 @@ export class PageSession {
     if (data.length > 0) {
       const pngHash = crypto.createHash("sha1").update(data).digest("hex");
       if (this._lastEmittedQuality === "lossless" && pngHash === this._lastLosslessHash) {
+        this._suppressScreencastUntil = this._postLosslessSuppressMs > 0
+          ? Date.now() + this._postLosslessSuppressMs
+          : 0;
         return data;
       }
       this._lastLosslessHash = pngHash;
@@ -1659,6 +1756,9 @@ export class PageSession {
       if (seq === null) {
         return Buffer.alloc(0);
       }
+      this._suppressScreencastUntil = this._postLosslessSuppressMs > 0
+        ? Date.now() + this._postLosslessSuppressMs
+        : 0;
     }
     return data;
   }
@@ -1666,7 +1766,10 @@ export class PageSession {
   async pause() {
     this._stateEpoch += 1;
     this._paused = true;
+    this._draggingButtons = 0;
     this._clearSettleTimer();
+    this._clearAckTimers();
+    this._clearPostLosslessSuppress();
     await this._stopScreencast();
   }
 
@@ -1674,6 +1777,7 @@ export class PageSession {
     if (this._closed) return;
     const epoch = ++this._stateEpoch;
     this._paused = false;
+    this._clearPostLosslessSuppress();
     this._resetFrameDedup();
     await this._startScreencast();
     if (this._closed || this._paused) {
@@ -1697,7 +1801,10 @@ export class PageSession {
     if (this._closed) return;
     this._stateEpoch += 1;
     this._closed = true;
+    this._draggingButtons = 0;
     this._clearSettleTimer();
+    this._clearAckTimers();
+    this._clearPostLosslessSuppress();
     this._resolveLoadWaiters();
     this._childSessions.clear();
 
@@ -1728,6 +1835,8 @@ export class BrowserController {
     spawnFn = spawn,
     connectionFactory = () => new CdpConnection(),
     settleDelayMs = DEFAULT_SETTLE_DELAY_MS,
+    minScreencastIntervalMs = DEFAULT_MIN_SCREENCAST_INTERVAL_MS,
+    postLosslessSuppressMs = DEFAULT_POST_LOSSLESS_SUPPRESS_MS,
     browserStartupTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
     exitTimeoutMs = DEFAULT_EXIT_TIMEOUT_MS,
     rmRetries = DEFAULT_RM_RETRIES,
@@ -1740,6 +1849,8 @@ export class BrowserController {
     this._spawnFn = spawnFn;
     this._connectionFactory = connectionFactory;
     this._settleDelayMs = settleDelayMs;
+    this._minScreencastIntervalMs = minScreencastIntervalMs;
+    this._postLosslessSuppressMs = postLosslessSuppressMs;
     this._browserStartupTimeoutMs = browserStartupTimeoutMs;
     this._exitTimeoutMs = exitTimeoutMs;
     this._rmRetries = rmRetries;
@@ -1957,6 +2068,8 @@ export class BrowserController {
       zoomPercent,
       frameDir: this._frameDir,
       settleDelayMs: this._settleDelayMs,
+      minScreencastIntervalMs: this._minScreencastIntervalMs,
+      postLosslessSuppressMs: this._postLosslessSuppressMs,
       onFrame,
       onMeta,
       onExternalClick,

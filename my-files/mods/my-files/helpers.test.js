@@ -13,6 +13,8 @@ import {
   isNarrowToolbar,
   mapPointerToCss,
   clampPanOffset,
+  createMouseInputQueue,
+  updateFrameLayerStack,
   normalizeAssetPath,
   isPrivateOrLoopbackHost,
   shouldAllowRequestUrl,
@@ -496,4 +498,116 @@ test("resolveShortcutAction maps focused preview shortcuts and passes through ot
   assert.deepEqual(resolveShortcutAction({ key: "Escape", modifiers: {} }, true), { type: "close_overlay" });
   assert.deepEqual(resolveShortcutAction({ key: "escape", modifiers: {} }, true), { type: "close_overlay" });
   assert.equal(resolveShortcutAction({ key: "ArrowDown", modifiers: {} }, true), null);
+});
+
+test("createMouseInputQueue preserves FIFO order, coalesces moves, drops stale hover before down, and injects final drag move before up", () => {
+  const q = createMouseInputQueue();
+
+  // Stale hover move is popped when left button down arrives.
+  q.enqueue({ type: "move", button: "none", buttons: 0, x: 5, y: 5, modifiers: 0 }, true);
+  assert.equal(q.length, 1);
+  q.enqueue({ type: "down", button: "left", buttons: 1, x: 10, y: 20, clickCount: 1, modifiers: 0 }, true);
+  assert.equal(q.length, 1);
+
+  // Rapid drag moves coalesce in place while keeping the exact latest coordinate.
+  q.enqueue({ type: "move", button: "left", buttons: 1, x: 15, y: 20, clickCount: 1, modifiers: 0 }, false);
+  q.enqueue({ type: "move", button: "left", buttons: 1, x: 22, y: 20, clickCount: 1, modifiers: 0 }, false);
+  q.enqueue({ type: "move", button: "left", buttons: 1, x: 30, y: 21, clickCount: 1, modifiers: 0 }, false);
+  assert.equal(q.length, 2);
+
+  // Up at a different coordinate updates the trailing drag move to the exact release position.
+  q.enqueue({ type: "up", button: "left", buttons: 0, x: 35, y: 22, clickCount: 1, modifiers: 8 }, true);
+  assert.equal(q.length, 3);
+
+  const drained1 = [];
+  for (let item = q.shift(); item; item = q.shift()) drained1.push(item);
+  assert.deepEqual(
+    drained1.map((i) => ({ type: i.payload.type, button: i.payload.button, buttons: i.payload.buttons, x: i.payload.x, y: i.payload.y, uc: i.updateCursor })),
+    [
+      { type: "down", button: "left", buttons: 1, x: 10, y: 20, uc: true },
+      { type: "move", button: "left", buttons: 1, x: 35, y: 22, uc: false },
+      { type: "up", button: "left", buttons: 0, x: 35, y: 22, uc: true }
+    ]
+  );
+
+  // Separate down..up sequence where up differs after last drag move was already shifted -> injects synthetic move.
+  q.enqueue({ type: "down", button: "left", buttons: 1, x: 50, y: 10, clickCount: 1, modifiers: 0 }, true);
+  assert.equal(q.shift().payload.type, "down");
+  q.enqueue({ type: "move", button: "left", buttons: 1, x: 60, y: 10, clickCount: 1, modifiers: 0 }, false);
+  assert.equal(q.shift().payload.x, 60);
+  q.enqueue({ type: "up", button: "left", buttons: 0, x: 64, y: 11, clickCount: 1, modifiers: 0 }, true);
+  const drained2 = [q.shift(), q.shift()];
+  assert.equal(drained2[0].payload.type, "move");
+  assert.equal(drained2[0].payload.button, "left");
+  assert.equal(drained2[0].payload.buttons, 1);
+  assert.equal(drained2[0].payload.x, 64);
+  assert.equal(drained2[0].payload.y, 11);
+  assert.equal(drained2[0].payload.queryCursor, false);
+  assert.equal(drained2[1].payload.type, "up");
+  assert.equal(q.shift(), null);
+
+  // When up matches the last sent drag move coordinate, do not emit a duplicate move.
+  q.enqueue({ type: "down", button: "left", buttons: 1, x: 80, y: 10, clickCount: 1, modifiers: 0 }, true);
+  q.shift();
+  q.enqueue({ type: "up", button: "left", buttons: 0, x: 80, y: 10, clickCount: 1, modifiers: 0 }, true);
+  assert.equal(q.length, 1);
+  assert.equal(q.shift().payload.type, "up");
+
+  // Hover moves coalesce independently and updateCursor ORs cleanly.
+  q.enqueue({ type: "move", button: "none", buttons: 0, x: 1, y: 2, modifiers: 0 }, true);
+  q.enqueue({ type: "move", button: "none", buttons: 0, x: 3, y: 4, modifiers: 0 }, false);
+  assert.equal(q.length, 1);
+  const hover = q.shift();
+  assert.equal(hover.payload.x, 3);
+  assert.equal(hover.payload.y, 4);
+  assert.equal(hover.updateCursor, true);
+
+  // Separate down..up sequences never cross-coalesce.
+  q.enqueue({ type: "down", button: "left", buttons: 1, x: 1, y: 1, clickCount: 1, modifiers: 0 }, true);
+  q.enqueue({ type: "up", button: "left", buttons: 0, x: 1, y: 1, clickCount: 1, modifiers: 0 }, true);
+  q.enqueue({ type: "down", button: "left", buttons: 1, x: 2, y: 2, clickCount: 1, modifiers: 0 }, true);
+  q.enqueue({ type: "up", button: "left", buttons: 0, x: 2, y: 2, clickCount: 1, modifiers: 0 }, true);
+  assert.equal(q.length, 4);
+  q.clear();
+  assert.equal(q.length, 0);
+});
+
+test("updateFrameLayerStack pins an aged anchor, deduplicates paths, caps recent layers, and respects maxAnchorLag", () => {
+  let state = updateFrameLayerStack(null, "f1.png", 1000);
+  assert.equal(state.anchor, null);
+  assert.deepEqual(state.layers, ["f1.png"]);
+
+  // Second frame pins f1 as anchor even before anchorAgeMs elapses.
+  state = updateFrameLayerStack(state, "f2.jpg", 1020);
+  assert.equal(state.anchor, "f1.png");
+  assert.deepEqual(state.layers, ["f1.png", "f2.jpg"]);
+
+  // Duplicate tail path is a no-op.
+  const same = updateFrameLayerStack(state, "f2.jpg", 1030);
+  assert.strictEqual(same, state);
+
+  // Burst of frames inside anchorAgeMs keeps f1 pinned as anchor so undecoded bursts never flash.
+  state = updateFrameLayerStack(state, "f3.jpg", 1040);
+  state = updateFrameLayerStack(state, "f4.jpg", 1060);
+  state = updateFrameLayerStack(state, "f5.jpg", 1080);
+  state = updateFrameLayerStack(state, "f6.jpg", 1100);
+  state = updateFrameLayerStack(state, "f7.jpg", 1110);
+  assert.equal(state.anchor, "f1.png");
+  assert.equal(state.recent.length, 6);
+  assert.deepEqual(state.layers, ["f1.png", "f2.jpg", "f3.jpg", "f4.jpg", "f5.jpg", "f6.jpg", "f7.jpg"]);
+
+  // Once newer frames age past anchorAgeMs (120ms), anchor promotes to newest aged entry (f5 at 1080 -> age 120ms).
+  state = updateFrameLayerStack(state, "f8.png", 1200);
+  assert.equal(state.anchor, "f5.jpg");
+  assert.equal(state.layers[0], "f5.jpg");
+  assert.equal(state.layers[state.layers.length - 1], "f8.png");
+
+  // maxAnchorLag advances anchor so it never lags past the daemon's disk ring.
+  let lagState = updateFrameLayerStack(null, "a1.png", 0, { maxRecent: 4, anchorAgeMs: 10000, maxAnchorLag: 5 });
+  for (let i = 2; i <= 8; i++) {
+    lagState = updateFrameLayerStack(lagState, `a${i}.jpg`, i * 10, { maxRecent: 4, anchorAgeMs: 10000, maxAnchorLag: 5 });
+  }
+  assert.notEqual(lagState.anchor, "a1.png");
+  assert.equal(lagState.layers[0], lagState.anchor);
+  assert.ok(lagState.seq - lagState.anchorSeq <= 5);
 });

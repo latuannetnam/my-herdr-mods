@@ -96,6 +96,170 @@ export function clampPanOffset({ panX, panY, contentW, contentH, viewW, viewH } 
   return { panX: x === 0 ? 0 : x, panY: y === 0 ? 0 : y };
 }
 
+export function createMouseInputQueue() {
+  const queue = [];
+  let inDrag = false;
+  let lastDragPos = null;
+
+  return {
+    enqueue(payload, updateCursor = false) {
+      if (!payload || typeof payload !== "object") return;
+      const type = payload.type;
+      const buttons = Number.isFinite(payload.buttons) ? payload.buttons : 0;
+      const button = payload.button ?? (type === "move" ? "none" : "left");
+
+      if (type === "down") {
+        if (queue.length > 0) {
+          const tail = queue[queue.length - 1];
+          const tailButtons = Number.isFinite(tail.payload.buttons) ? tail.payload.buttons : 0;
+          if (tail.payload.type === "move" && (tailButtons & 1) === 0) {
+            queue.pop();
+          }
+        }
+        inDrag = button === "left" && (buttons & 1) !== 0;
+        lastDragPos = inDrag ? { x: payload.x, y: payload.y } : null;
+        queue.push({ payload, updateCursor: Boolean(updateCursor) });
+        return;
+      }
+
+      if (type === "move") {
+        if (queue.length > 0) {
+          const tail = queue[queue.length - 1];
+          const tailButtons = Number.isFinite(tail.payload.buttons) ? tail.payload.buttons : 0;
+          const tailButton = tail.payload.button ?? "none";
+          if (tail.payload.type === "move" && tailButtons === buttons && tailButton === button) {
+            tail.payload = payload;
+            tail.updateCursor = Boolean(tail.updateCursor || updateCursor);
+            if ((buttons & 1) !== 0) {
+              lastDragPos = { x: payload.x, y: payload.y };
+            }
+            return;
+          }
+        }
+        queue.push({ payload, updateCursor: Boolean(updateCursor) });
+        if ((buttons & 1) !== 0) {
+          lastDragPos = { x: payload.x, y: payload.y };
+        }
+        return;
+      }
+
+      if (type === "up") {
+        if (inDrag && button === "left") {
+          const tail = queue.length > 0 ? queue[queue.length - 1] : null;
+          const tailButtons = tail && Number.isFinite(tail.payload.buttons) ? tail.payload.buttons : 0;
+          if (tail && tail.payload.type === "move" && (tailButtons & 1) !== 0) {
+            tail.payload = {
+              ...tail.payload,
+              x: payload.x,
+              y: payload.y,
+              modifiers: payload.modifiers ?? tail.payload.modifiers ?? 0
+            };
+          } else if (!lastDragPos || lastDragPos.x !== payload.x || lastDragPos.y !== payload.y) {
+            queue.push({
+              payload: {
+                type: "move",
+                button: "left",
+                buttons: 1,
+                x: payload.x,
+                y: payload.y,
+                clickCount: 1,
+                modifiers: payload.modifiers ?? 0,
+                queryCursor: false
+              },
+              updateCursor: false
+            });
+          }
+          inDrag = false;
+          lastDragPos = null;
+        }
+        queue.push({ payload, updateCursor: Boolean(updateCursor) });
+        return;
+      }
+
+      queue.push({ payload, updateCursor: Boolean(updateCursor) });
+    },
+    shift() {
+      return queue.length > 0 ? queue.shift() : null;
+    },
+    clear() {
+      queue.length = 0;
+      inDrag = false;
+      lastDragPos = null;
+    },
+    get length() {
+      return queue.length;
+    }
+  };
+}
+
+export function updateFrameLayerStack(
+  state,
+  nextPath,
+  nowMs = Date.now(),
+  { maxRecent = 6, anchorAgeMs = 120, maxAnchorLag = 12 } = {}
+) {
+  const baseState = state && typeof state === "object"
+    ? state
+    : { anchor: null, anchorSeq: 0, recent: [], seq: 0, layers: [] };
+
+  if (typeof nextPath !== "string" || !nextPath) {
+    return baseState;
+  }
+
+  const prevRecent = Array.isArray(baseState.recent) ? baseState.recent : [];
+  if (prevRecent.length > 0 && prevRecent[prevRecent.length - 1].path === nextPath) {
+    return baseState;
+  }
+
+  const seq = (Number.isFinite(baseState.seq) ? baseState.seq : 0) + 1;
+  let anchor = typeof baseState.anchor === "string" && baseState.anchor ? baseState.anchor : null;
+  let anchorSeq = Number.isFinite(baseState.anchorSeq) ? baseState.anchorSeq : 0;
+
+  // Promote the newest already-rendered frame that has aged past anchorAgeMs.
+  let promoted = null;
+  for (let i = prevRecent.length - 1; i >= 0; i--) {
+    const entry = prevRecent[i];
+    if (nowMs - entry.ts >= anchorAgeMs) {
+      promoted = entry;
+      break;
+    }
+  }
+  if (promoted) {
+    anchor = promoted.path;
+    anchorSeq = promoted.seq;
+  } else if (!anchor && prevRecent.length > 0) {
+    anchor = prevRecent[0].path;
+    anchorSeq = prevRecent[0].seq;
+  }
+
+  const recentLimit = Math.max(1, Math.floor(Number(maxRecent) || 6));
+  const recent = prevRecent.filter((entry) => entry.path !== nextPath);
+  recent.push({ path: nextPath, ts: nowMs, seq });
+  const trimmed = recent.slice(-recentLimit);
+
+  // Guard against the anchor falling behind the daemon's disk frame ring.
+  const lagLimit = Math.max(1, Math.floor(Number(maxAnchorLag) || 12));
+  if (anchor && seq - anchorSeq > lagLimit && trimmed.length > 0) {
+    anchor = trimmed[0].path;
+    anchorSeq = trimmed[0].seq;
+  }
+
+  const seen = new Set();
+  const layers = [];
+  if (anchor) {
+    seen.add(anchor);
+    layers.push(anchor);
+  }
+  for (const entry of trimmed) {
+    if (!seen.has(entry.path)) {
+      seen.add(entry.path);
+      layers.push(entry.path);
+    }
+  }
+
+  return { anchor, anchorSeq, recent: trimmed, seq, layers };
+}
+
 function validateAndNormalizeCandidate(candidate) {
   if (candidate.includes("\0")) return { ok: false, reason: "null-byte" };
   if (candidate.startsWith("\\\\")) return { ok: false, reason: "unc-path" };

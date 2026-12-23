@@ -900,6 +900,8 @@ describe("PageSession request policy & link interception", () => {
       browserContextId: "bc-dedup",
       sessionOrigin: "http://127.0.0.1:45678",
       settleDelayMs: 5000,
+      minScreencastIntervalMs: 0,
+      postLosslessSuppressMs: 0,
       loadTimeoutMs: 50,
       onFrame: (f) => emitted.push({ ext: f.ext, quality: f.quality, seq: f.seq })
     });
@@ -940,6 +942,118 @@ describe("PageSession request policy & link interception", () => {
     await session.navigate("http://127.0.0.1:45678/index.html");
     assert.equal(emitted.length, 7);
     assert.equal(emitted[6].quality, "lossless");
+
+    await session.close();
+  });
+
+  it("skips cursor eval and settle capture during drag moves, then settles on mouse up", async () => {
+    const evalCalls = [];
+    const captures = [];
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x09]).toString("base64");
+    const cdp = {
+      async send(method, params) {
+        if (method === "Runtime.evaluate") {
+          evalCalls.push(params.expression);
+          return { result: { value: "pointer" } };
+        }
+        if (method === "Page.captureScreenshot") {
+          captures.push(Date.now());
+          return { data: fakePng };
+        }
+        return {};
+      },
+      on() {
+        return () => {};
+      }
+    };
+
+    const session = new PageSession({
+      cdp,
+      cdpSessionId: "cdp-drag",
+      appSessionId: "s-drag",
+      targetId: "t-drag",
+      browserContextId: "bc-drag",
+      settleDelayMs: 30
+    });
+
+    await session.dispatchMouse({ type: "down", button: "left", buttons: 1, x: 100, y: 50, clickCount: 1 });
+    assert.equal(evalCalls.length, 1, "down should query cursor");
+
+    await session.dispatchMouse({ type: "move", button: "left", buttons: 1, x: 120, y: 50, clickCount: 1 });
+    await session.dispatchMouse({ type: "move", button: "left", buttons: 1, x: 140, y: 50, clickCount: 1 });
+    assert.equal(evalCalls.length, 1, "drag moves must skip cursor Runtime.evaluate");
+
+    // Simulate a screencast frame arriving while dragging: must NOT schedule settle capture.
+    const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02]).toString("base64");
+    await session._handleScreencastFrame({ sessionId: 1, data: jpg });
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(captures.length, 0, "must not run captureLosslessPng mid-drag");
+
+    // Release triggers cursor query and settle capture.
+    await session.dispatchMouse({ type: "up", button: "left", buttons: 0, x: 140, y: 50, clickCount: 1 });
+    assert.equal(evalCalls.length, 2, "up should query cursor");
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(captures.length, 1, "must capture lossless PNG after mouse up");
+
+    await session.close();
+  });
+
+  it("acks screencast frames after emitting and suppresses post-lossless echo until new input", async () => {
+    const order = [];
+    const emitted = [];
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x11]).toString("base64");
+    const jpg1 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22]).toString("base64");
+    const jpg2 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x33, 0x44]).toString("base64");
+    const jpg3 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x55, 0x66]).toString("base64");
+
+    const cdp = {
+      async send(method, params) {
+        if (method === "Page.screencastFrameAck") {
+          order.push(`ack:${params.sessionId}`);
+          return {};
+        }
+        if (method === "Page.captureScreenshot") {
+          return { data: png };
+        }
+        return {};
+      },
+      on() {
+        return () => {};
+      }
+    };
+
+    const session = new PageSession({
+      cdp,
+      cdpSessionId: "cdp-bp",
+      appSessionId: "s-bp",
+      targetId: "t-bp",
+      browserContextId: "bc-bp",
+      settleDelayMs: 5000,
+      minScreencastIntervalMs: 0,
+      postLosslessSuppressMs: 500,
+      onFrame: (f) => {
+        order.push(`emit:${f.quality}:${f.seq}`);
+        emitted.push(f);
+      }
+    });
+
+    await session._handleScreencastFrame({ sessionId: 7, data: jpg1 });
+    assert.deepEqual(order, ["emit:fast:1", "ack:7"], "frame must emit before ack");
+
+    // Capture lossless PNG -> suppresses subsequent compositor echo frame.
+    await session.captureLosslessPng();
+    assert.equal(emitted.length, 2);
+    assert.equal(emitted[1].quality, "lossless");
+
+    await session._handleScreencastFrame({ sessionId: 8, data: jpg2 });
+    assert.equal(emitted.length, 2, "spurious post-lossless echo must be suppressed");
+    assert.equal(order[order.length - 1], "ack:8", "suppressed frame must still be acked");
+
+    // New user input clears suppression immediately.
+    await session.dispatchMouse({ type: "move", button: "none", buttons: 0, x: 10, y: 10, queryCursor: false });
+    await session._handleScreencastFrame({ sessionId: 9, data: jpg3 });
+    assert.equal(emitted.length, 3, "screencast frame after user input must emit");
+    assert.equal(emitted[2].quality, "fast");
 
     await session.close();
   });
@@ -1217,6 +1331,95 @@ describe("BrowserController real browser integration", () => {
       await controller.closeAll();
       await new Promise((resolve) => server.close(resolve));
       fs.rmSync(fixtureDir, { recursive: true, force: true });
+    }
+  });
+
+  it("drags an HTML range slider to an exact value and settles on lossless PNG without JPEG echo", async (t) => {
+    if (!findBrowserBinary()) {
+      t.skip("No local Chromium-based browser binary found");
+      return;
+    }
+
+    const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Range Precision</title>
+  <style>
+    body { margin: 0; padding: 20px; background: #fff; font: 16px sans-serif; }
+    input[type="range"] { width: 300px; margin: 0; display: block; }
+  </style>
+</head>
+<body>
+  <input id="price" type="range" min="4" max="14" step="0.1" value="10">
+  <output id="out">10</output>
+  <script>
+    const el = document.getElementById("price");
+    el.oninput = () => { document.getElementById("out").textContent = el.value; };
+  </script>
+</body>
+</html>`;
+
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(html);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const sessionOrigin = `http://127.0.0.1:${port}`;
+
+    const frames = [];
+    const controller = new BrowserController({ frameDir: null, settleDelayMs: 120 });
+    try {
+      const session = await controller.createPageSession({
+        sessionOrigin,
+        width: 420,
+        height: 160,
+        dpr: 2,
+        allowExternal: false,
+        colorScheme: "light",
+        zoomPercent: 100,
+        onFrame: (f) => frames.push({ seq: f.seq, quality: f.quality, ext: f.ext })
+      });
+
+      await session.navigate(`${sessionOrigin}/slider.html`);
+      const rect = await session._eval(`(() => {
+        const r = document.getElementById("price").getBoundingClientRect();
+        return { left: r.left, top: r.top, width: r.width, height: r.height };
+      })()`);
+      const y = Math.round(rect.top + rect.height / 2);
+      const startX = Math.round(rect.left + rect.width * 0.6); // value 10
+
+      // Find exact x coordinate that produces value "8" on this browser's range thumb geometry.
+      let targetX = Math.round(rect.left + rect.width * 0.4);
+      await session.dispatchMouse({ type: "down", button: "left", buttons: 1, x: startX, y, clickCount: 1 });
+      for (let x = targetX - 8; x <= targetX + 8; x++) {
+        await session.dispatchMouse({ type: "move", button: "left", buttons: 1, x, y, clickCount: 1, queryCursor: false });
+        const v = await session._eval(`document.getElementById("price").value`);
+        if (v === "8") {
+          targetX = x;
+          break;
+        }
+      }
+      await session.dispatchMouse({ type: "move", button: "left", buttons: 1, x: targetX, y, clickCount: 1, queryCursor: false });
+      await session.dispatchMouse({ type: "up", button: "left", buttons: 0, x: targetX, y, clickCount: 1 });
+
+      // Wait for settle capture + post-lossless echo window.
+      await new Promise((r) => setTimeout(r, 420));
+
+      const finalVal = await session._eval(`document.getElementById("price").value`);
+      const outVal = await session._eval(`document.getElementById("out").textContent`);
+      assert.equal(finalVal, "8", "range slider must land on exact value 8");
+      assert.equal(outVal, "8");
+      assert.ok(frames.length >= 1);
+      assert.equal(
+        frames[frames.length - 1].quality,
+        "lossless",
+        `expected final settled frame to be lossless PNG, got ${JSON.stringify(frames.slice(-5))}`
+      );
+    } finally {
+      await controller.closeAll();
+      await new Promise((resolve) => server.close(resolve));
     }
   });
 });
@@ -2144,7 +2347,7 @@ describe("html-preview-daemon", () => {
     }
   });
 
-  it("writes frames atomically as s<id>-f<seq>.(png|jpg) and keeps only rolling 5-frame window", async () => {
+  it("writes frames atomically as s<id>-f<seq>.(png|jpg) and keeps only rolling 16-frame window", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-frames-"));
     const rootDir = path.join(tmpDir, "site");
     fs.mkdirSync(rootDir, { recursive: true });
@@ -2177,29 +2380,29 @@ describe("html-preview-daemon", () => {
       const page = fakeBrowser.created[0];
       const jpg = makeTestJpeg(400, 300);
       const png = makeTestPng(400, 300);
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 15; i++) {
         page.emitFrame({ data: jpg, ext: "jpg", quality: "fast" });
       }
       page.emitFrame({ data: png, ext: "png", quality: "lossless" });
       page.emitFrame({ data: png, ext: "png", quality: "lossless" });
 
-      const frame = await client.nextFrame("s1", { after: 7, timeout: 1000 });
+      const frame = await client.nextFrame("s1", { after: 17, timeout: 1000 });
       assert.equal(frame.changed, true);
-      assert.equal(frame.seq, 8);
+      assert.equal(frame.seq, 18);
       assert.equal(frame.quality, "lossless");
-      assert.equal(frame.framePath, "data/my-files-preview/s1-f8.png");
+      assert.equal(frame.framePath, "data/my-files-preview/s1-f18.png");
 
       // Give async unlink a tick if still completing.
       await new Promise((r) => setTimeout(r, 30));
-      const files = fs.readdirSync(framesDir).sort();
+      const files = fs.readdirSync(framesDir).sort((a, b) => {
+        const na = Number(/-f(\d+)\./.exec(a)?.[1] || 0);
+        const nb = Number(/-f(\d+)\./.exec(b)?.[1] || 0);
+        return na - nb;
+      });
       assert.equal(files.some((n) => n.endsWith(".tmp")), false);
-      assert.deepEqual(files, [
-        "s1-f4.jpg",
-        "s1-f5.jpg",
-        "s1-f6.jpg",
-        "s1-f7.png",
-        "s1-f8.png"
-      ]);
+      assert.equal(files.length, 16);
+      assert.deepEqual(files.slice(0, 2), ["s1-f3.jpg", "s1-f4.jpg"]);
+      assert.deepEqual(files.slice(-2), ["s1-f17.png", "s1-f18.png"]);
 
       await daemon.close();
       const afterShutdown = fs.existsSync(framesDir) ? fs.readdirSync(framesDir) : [];
@@ -2902,6 +3105,77 @@ describe("html-preview-daemon", () => {
       assert.equal(fs.existsSync(`${lockfilePath}.starting`), false, "startup sentinel must be cleaned up");
     } finally {
       await spawnedDaemon?.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent /mouse requests strictly in FIFO order per session", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-mouse-fifo-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "index.html"), "<h1>FIFO</h1>");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const baseFake = createFakeBrowserController();
+    const events = [];
+    let releaseFirst;
+    const firstEntered = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    let unblockFirst;
+    const firstGate = new Promise((resolve) => {
+      unblockFirst = resolve;
+    });
+
+    const fifoBrowser = {
+      created: baseFake.created,
+      closed: baseFake.closed,
+      async createPageSession(opts) {
+        const page = await baseFake.createPageSession(opts);
+        page.dispatchMouse = async (body) => {
+          events.push(`start:${body.type}:${body.x}`);
+          if (body.x === 10) {
+            releaseFirst();
+            await firstGate;
+          }
+          events.push(`end:${body.type}:${body.x}`);
+          return { cursor: "default" };
+        };
+        return page;
+      },
+      closeAll: () => baseFake.closeAll()
+    };
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: fifoBrowser,
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const opened = await client.openSession({ root: rootDir, path: "index.html", width: 320, height: 240, dpr: 1 });
+      const p1 = client.mouse(opened.sessionId, { type: "down", button: "left", buttons: 1, x: 10, y: 10 });
+      await firstEntered;
+      const p2 = client.mouse(opened.sessionId, { type: "move", button: "left", buttons: 1, x: 20, y: 10 });
+      const p3 = client.mouse(opened.sessionId, { type: "up", button: "left", buttons: 0, x: 30, y: 10 });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(events, ["start:down:10"], "subsequent mouse requests must wait for earlier request");
+      unblockFirst();
+      await Promise.all([p1, p2, p3]);
+      assert.deepEqual(events, [
+        "start:down:10",
+        "end:down:10",
+        "start:move:20",
+        "end:move:20",
+        "start:up:30",
+        "end:up:30"
+      ]);
+    } finally {
+      unblockFirst?.();
+      await daemon.close().catch(() => {});
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
