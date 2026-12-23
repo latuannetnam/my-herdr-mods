@@ -300,3 +300,146 @@ test("handles protocol-relative URLs, ordered list start offset, and non-string 
 
   assert.deepEqual(renderMarkdownToHtml(null), { html: "", title: "", mermaidCount: 0 });
 });
+
+test("blocks protocol-relative backslash variants in links, images, and mermaidScriptUrl", () => {
+  const md = [
+    "[a](/\\evil.example/x)",
+    "[b](<\\\\\\/evil.example/x>)",
+    "[c](<\\\\\\\\evil.example/x>)",
+    "![d](/\\evil.example/a.png)",
+    "![e](<\\\\\\/evil.example/a.png>)",
+    "![f](<\\\\\\\\evil.example/a.png>)"
+  ].join("\n");
+
+  const res = renderMarkdownToHtml(md);
+  assert.ok(!/href\s*=/.test(res.html), `expected no href attributes, got: ${res.html}`);
+  assert.ok(!/src\s*=/.test(res.html), `expected no src attributes, got: ${res.html}`);
+
+  for (const badScript of ["/\\evil.example/m.js", "\\/evil.example/m.js", "\\\\evil.example/m.js"]) {
+    const html = wrapStandaloneMermaidDocument("flowchart LR\nA-->B", { mermaidScriptUrl: badScript });
+    assert.ok(html.includes('<script src="/_herdr/mermaid.min.js"></script>'), `expected fallback for ${badScript}`);
+  }
+});
+
+test("zoom-out and Ctrl+Wheel down do not jump up to 25% when auto-fitted below MIN_SCALE", async () => {
+  const html = wrapStandaloneMermaidDocument("flowchart LR\nA-->B");
+  const [inlineScript] = extractInlineScripts(html);
+
+  const listeners = new Map();
+  const makeEl = (tag) => {
+    const elListeners = new Map();
+    return {
+      tagName: tag,
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      style: { transform: "", height: "", maxWidth: "" },
+      classList: { contains: (c) => c === "herdr-standalone", add() {}, remove() {} },
+      addEventListener(type, fn) {
+        if (!elListeners.has(type)) elListeners.set(type, []);
+        elListeners.get(type).push(fn);
+      },
+      dispatch(type, evt) {
+        for (const fn of elListeners.get(type) || []) fn(evt);
+      },
+      setAttribute() {},
+      getAttribute(name) {
+        if (name === "data-action") return this._action || "";
+        return null;
+      },
+      querySelector(sel) { return this._children?.[sel] || null; },
+      querySelectorAll(sel) { return this._lists?.[sel] || []; },
+      replaceChildren() { this._svg = null; },
+      appendChild(node) { this._svg = node; },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 480 }; },
+      clientWidth: 640,
+      clientHeight: 480
+    };
+  };
+
+  const pctBtn = makeEl("button");
+  pctBtn._action = "zoom-reset";
+  const zoomOutBtn = makeEl("button");
+  zoomOutBtn._action = "zoom-out";
+  const stage = makeEl("div");
+  const viewport = makeEl("div");
+  const srcEl = makeEl("pre");
+  srcEl.textContent = "flowchart LR\nA-->B";
+  const card = makeEl("figure");
+  card._children = {
+    ".herdr-mermaid-viewport": viewport,
+    ".herdr-mermaid-stage": stage,
+    ".herdr-mermaid-src": srcEl,
+    "[data-action='zoom-reset']": pctBtn,
+    "[data-action='focus-open']": null
+  };
+  card._lists = { "[data-action]": [zoomOutBtn, pctBtn] };
+
+  const fakeSvg = {
+    nodeName: "svg",
+    viewBox: { baseVal: { width: 3500, height: 1000 } },
+    style: { maxWidth: "" },
+    setAttribute() {},
+    getAttribute() { return null; },
+    querySelectorAll() { return []; },
+    getBoundingClientRect() { return { width: 3500, height: 1000 }; }
+  };
+
+  const fakeWindow = {
+    innerHeight: 480,
+    mermaid: {
+      initialize() {},
+      async render() { return { svg: "<svg></svg>" }; }
+    },
+    matchMedia() { return { matches: false, addEventListener() {} }; },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener() {}
+  };
+  const fakeDocument = {
+    body: makeEl("body"),
+    getElementById() { return null; },
+    querySelectorAll(sel) { return sel === ".herdr-mermaid-card" ? [card] : []; },
+    addEventListener() {},
+    importNode(node) { return node; }
+  };
+  class FakeDOMParser {
+    parseFromString() {
+      return { documentElement: fakeSvg, querySelector() { return null; } };
+    }
+  }
+
+  const run = new Function("window", "document", "DOMParser", inlineScript);
+  run(fakeWindow, fakeDocument, FakeDOMParser);
+  // Wait for Promise.allSettled inside renderAll().
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(fakeWindow.__herdrMermaidReady, true);
+  // Fit scale for 3500px inside 640-32=608px is ~0.1737 (17%).
+  assert.equal(pctBtn.textContent, "17%");
+
+  zoomOutBtn.dispatch("click", { currentTarget: zoomOutBtn });
+  assert.equal(pctBtn.textContent, "17%");
+
+  let prevented = false;
+  viewport.dispatch("wheel", {
+    ctrlKey: true,
+    metaKey: false,
+    deltaY: 120,
+    clientX: 320,
+    clientY: 240,
+    preventDefault() { prevented = true; }
+  });
+  assert.equal(prevented, true);
+  assert.equal(pctBtn.textContent, "17%");
+
+  // Wheel up still zooms in smoothly from 17% (not stuck at floor).
+  viewport.dispatch("wheel", {
+    ctrlKey: true,
+    metaKey: false,
+    deltaY: -120,
+    clientX: 320,
+    clientY: 240,
+    preventDefault() {}
+  });
+  assert.equal(pctBtn.textContent, "20%");
+});

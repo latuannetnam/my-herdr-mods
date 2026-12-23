@@ -13,6 +13,7 @@ const SAFE_BR_RE = /^<br\s*\/?>$/i;
 const TABLE_DELIM_CELL_RE = /^\s*:?-+:?\s*$/;
 const LANG_TOKEN_RE = /^[a-zA-Z0-9_+#.-]+$/;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const PROTOCOL_REL_RE = /^[/\\]{2}/;
 const DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-zA-Z0-9+/=]+$/i;
 const CONTROL_WS_RE = /[\u0000-\u0020\u007f]+/g;
 const ASCII_PUNCT_RE = /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/;
@@ -87,7 +88,7 @@ function sanitizeLinkUrl(raw) {
 
   const compact = trimmed.replace(CONTROL_WS_RE, "");
   if (!compact) return null;
-  if (compact.startsWith("//")) return null;
+  if (PROTOCOL_REL_RE.test(compact)) return null;
   if (compact.startsWith("#")) return trimmed;
 
   if (URL_SCHEME_RE.test(compact)) {
@@ -108,7 +109,7 @@ function sanitizeImageUrl(raw) {
 
   const compact = trimmed.replace(CONTROL_WS_RE, "");
   if (!compact) return null;
-  if (compact.startsWith("//")) return null;
+  if (PROTOCOL_REL_RE.test(compact)) return null;
 
   if (URL_SCHEME_RE.test(compact)) {
     const lower = compact.toLowerCase();
@@ -130,7 +131,7 @@ function sanitizeScriptUrl(raw) {
     return DEFAULT_MERMAID_SCRIPT_URL;
   }
   const compact = trimmed.replace(CONTROL_WS_RE, "");
-  if (!compact || compact.startsWith("//")) return DEFAULT_MERMAID_SCRIPT_URL;
+  if (!compact || PROTOCOL_REL_RE.test(compact)) return DEFAULT_MERMAID_SCRIPT_URL;
   if (URL_SCHEME_RE.test(compact)) {
     const lower = compact.toLowerCase();
     if (lower.startsWith("http:") || lower.startsWith("https:")) {
@@ -1116,10 +1117,14 @@ function buildInlineScript() {
       return MAX_SCALE;
     }
     if (dir < 0) {
+      var minFloor = Math.min(currentScale, MIN_SCALE);
+      if (curPct <= ZOOM_STEPS[0] + 0.5) {
+        return minFloor;
+      }
       for (var j = ZOOM_STEPS.length - 1; j >= 0; j--) {
         if (ZOOM_STEPS[j] < curPct - 0.5) return ZOOM_STEPS[j] / 100;
       }
-      return MIN_SCALE;
+      return minFloor;
     }
     return clampScale(currentScale, false);
   }
@@ -1252,8 +1257,9 @@ function buildInlineScript() {
       e.preventDefault();
       if (state.hasError) return;
       var factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-      var nextScale = clampScale(state.scale * factor, false);
-      if (nextScale === state.scale) return;
+      var minFloor = Math.min(state.scale, MIN_SCALE);
+      var nextScale = Math.min(MAX_SCALE, Math.max(minFloor, state.scale * factor));
+      if (!isFinite(nextScale) || nextScale <= 0 || nextScale === state.scale) return;
       var rect = viewport.getBoundingClientRect();
       var cx = rect.left + rect.width / 2;
       var cy = rect.top + rect.height / 2;
