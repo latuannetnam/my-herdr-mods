@@ -27,6 +27,12 @@ import {
   fetchMediaToDisk
 } from "./asset-store.mjs";
 
+import {
+  DAEMON_VERSION,
+  startPreviewDaemon
+} from "./html-preview-daemon.mjs";
+import { createHtmlPreviewClient } from "./html-client.js";
+
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 function encodeWsServerTextFrame(text) {
@@ -1790,6 +1796,694 @@ describe("fetchMediaToDisk", () => {
       assert.equal(remaining.includes("media-seed-02-1.png"), false);
     } finally {
       fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function createFakeBrowserController() {
+  const created = [];
+  const closed = [];
+  let closeAllCalls = 0;
+
+  return {
+    created,
+    closed,
+    get closeAllCalls() {
+      return closeAllCalls;
+    },
+    async createPageSession(opts) {
+      const record = {
+        ...opts,
+        navigatedUrls: [],
+        reloads: 0,
+        zooms: [opts.zoomPercent],
+        colorSchemes: [opts.colorScheme],
+        policies: [opts.allowExternal],
+        resizes: [],
+        mouseEvents: [],
+        wheelEvents: [],
+        keyEvents: [],
+        paused: false,
+        closed: false,
+        blocked: { count: 0, origins: [] },
+        history: [],
+        historyIndex: -1,
+        title: "Fake Title",
+        selectedText: "selected sample",
+        emitFrame({ data, ext = "png", quality = "lossless", width, height }) {
+          opts.onFrame?.({
+            seq: 1,
+            data,
+            ext,
+            quality,
+            width: width ?? opts.width,
+            height: height ?? opts.height
+          });
+        },
+        emitExternalClick(url) {
+          opts.onExternalClick?.(url);
+        },
+        emitMarkdownLink(relPath) {
+          opts.onMarkdownLink?.(relPath);
+        },
+        _relPathFromUrl(url) {
+          try {
+            const parsed = new URL(url);
+            return decodeURIComponent(parsed.pathname).replace(/^\/+/, "");
+          } catch {
+            return "";
+          }
+        },
+        _meta() {
+          const currentPath = this.historyIndex >= 0 ? this.history[this.historyIndex] : "";
+          return {
+            title: this.title,
+            currentPath,
+            canGoBack: this.historyIndex > 0,
+            canGoForward: this.historyIndex >= 0 && this.historyIndex < this.history.length - 1
+          };
+        },
+        async navigate(url) {
+          this.navigatedUrls.push(url);
+          const rel = this._relPathFromUrl(url);
+          if (this.history[this.historyIndex] !== rel) {
+            this.history = this.history.slice(0, this.historyIndex + 1);
+            this.history.push(rel);
+            this.historyIndex = this.history.length - 1;
+          }
+          this.title = `Page: ${rel}`;
+          const meta = this._meta();
+          opts.onMeta?.(meta);
+          if (!this.paused) {
+            this.emitFrame({ data: makeTestPng(opts.width || 800, opts.height || 600) });
+          }
+          return meta;
+        },
+        async reload() {
+          this.reloads += 1;
+          if (!this.paused) {
+            this.emitFrame({ data: makeTestPng(opts.width || 800, opts.height || 600) });
+          }
+          const meta = this._meta();
+          return { title: meta.title, currentPath: meta.currentPath };
+        },
+        async historyMove(action) {
+          if (action === "back" && this.historyIndex > 0) {
+            this.historyIndex -= 1;
+          } else if (action === "forward" && this.historyIndex < this.history.length - 1) {
+            this.historyIndex += 1;
+          }
+          const meta = this._meta();
+          opts.onMeta?.(meta);
+          if (!this.paused) {
+            this.emitFrame({ data: makeTestPng(opts.width || 800, opts.height || 600) });
+          }
+          return meta;
+        },
+        async resize(dims) {
+          this.resizes.push(dims);
+          opts.width = dims.width ?? opts.width;
+          opts.height = dims.height ?? opts.height;
+          if (!this.paused) {
+            this.emitFrame({ data: makeTestPng(opts.width, opts.height) });
+          }
+        },
+        async dispatchMouse(ev) {
+          this.mouseEvents.push(ev);
+          return { cursor: "pointer" };
+        },
+        async dispatchWheel(ev) {
+          this.wheelEvents.push(ev);
+        },
+        async dispatchKey(ev) {
+          this.keyEvents.push(ev);
+        },
+        async copySelection() {
+          return this.selectedText;
+        },
+        setPolicy(allowExternal) {
+          this.policies.push(Boolean(allowExternal));
+        },
+        async setColorScheme(colorScheme) {
+          this.colorSchemes.push(colorScheme);
+          if (!this.paused) {
+            this.emitFrame({ data: makeTestPng(opts.width || 800, opts.height || 600) });
+          }
+        },
+        async setZoom(zoomPercent) {
+          this.zooms.push(zoomPercent);
+          if (!this.paused) {
+            this.emitFrame({ data: makeTestPng(opts.width || 800, opts.height || 600) });
+          }
+        },
+        async pause() {
+          this.paused = true;
+        },
+        async resume() {
+          this.paused = false;
+          this.emitFrame({ data: makeTestPng(opts.width || 800, opts.height || 600) });
+        },
+        getBlockedSummary() {
+          return { count: this.blocked.count, origins: [...this.blocked.origins] };
+        },
+        async close() {
+          if (this.closed) return;
+          this.closed = true;
+          closed.push(record);
+        }
+      };
+      created.push(record);
+      return record;
+    },
+    async closeAll() {
+      closeAllCalls += 1;
+      for (const rec of created) {
+        await rec.close();
+      }
+    }
+  };
+}
+
+describe("html-preview-daemon", () => {
+  it("rejects missing or invalid Bearer tokens with 401 on all control routes", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-auth-"));
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: fakeBrowser,
+      idleTimeoutMs: 60_000
+    });
+
+    const routes = [
+      ["GET", "/health"],
+      ["POST", "/session/open"],
+      ["POST", "/session/s1/resize"],
+      ["POST", "/session/s1/mouse"],
+      ["POST", "/session/s1/wheel"],
+      ["POST", "/session/s1/key"],
+      ["POST", "/session/s1/copy"],
+      ["POST", "/session/s1/zoom"],
+      ["POST", "/session/s1/theme"],
+      ["POST", "/session/s1/navigate"],
+      ["POST", "/session/s1/policy"],
+      ["POST", "/session/s1/reload"],
+      ["POST", "/session/s1/pause"],
+      ["POST", "/session/s1/resume"],
+      ["GET", "/session/s1/next-frame?after=0&timeout=10"],
+      ["POST", "/session/s1/stat"],
+      ["POST", "/session/s1/mark-external-browser"],
+      ["POST", "/session/s1/close"],
+      ["POST", "/media/fetch"],
+      ["POST", "/shutdown"]
+    ];
+
+    try {
+      for (const [method, route] of routes) {
+        const resMissing = await fetch(`http://127.0.0.1:${daemon.port}${route}`, {
+          method,
+          headers: method === "POST" ? { "Content-Type": "application/json" } : {},
+          body: method === "POST" ? "{}" : undefined
+        });
+        assert.equal(resMissing.status, 401, `Missing token should 401 for ${method} ${route}`);
+
+        const resWrong = await fetch(`http://127.0.0.1:${daemon.port}${route}`, {
+          method,
+          headers: {
+            Authorization: "Bearer wrong-token",
+            ...(method === "POST" ? { "Content-Type": "application/json" } : {})
+          },
+          body: method === "POST" ? "{}" : undefined
+        });
+        assert.equal(resWrong.status, 401, `Wrong token should 401 for ${method} ${route}`);
+      }
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("writes frames atomically as s<id>-f<seq>.(png|jpg) and keeps only rolling 3-frame window", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-frames-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "index.html"), "<h1>Frames</h1>");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: fakeBrowser,
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const opened = await client.openSession({
+        root: rootDir,
+        path: "index.html",
+        width: 400,
+        height: 300,
+        dpr: 1,
+        allowExternal: false
+      });
+      assert.equal(opened.sessionId, "s1");
+      assert.match(opened.framePath, /^data\/my-files-preview\/s1-f1\.png$/);
+
+      const page = fakeBrowser.created[0];
+      const jpg = makeTestJpeg(400, 300);
+      const png = makeTestPng(400, 300);
+      page.emitFrame({ data: jpg, ext: "jpg", quality: "fast" });
+      page.emitFrame({ data: jpg, ext: "jpg", quality: "fast" });
+      page.emitFrame({ data: png, ext: "png", quality: "lossless" });
+      page.emitFrame({ data: png, ext: "png", quality: "lossless" });
+
+      const frame = await client.nextFrame("s1", { after: 4, timeout: 1000 });
+      assert.equal(frame.changed, true);
+      assert.equal(frame.seq, 5);
+      assert.equal(frame.quality, "lossless");
+      assert.equal(frame.framePath, "data/my-files-preview/s1-f5.png");
+
+      // Give async unlink a tick if still completing.
+      await new Promise((r) => setTimeout(r, 30));
+      const files = fs.readdirSync(framesDir).sort();
+      assert.equal(files.some((n) => n.endsWith(".tmp")), false);
+      assert.deepEqual(files, ["s1-f3.jpg", "s1-f4.png", "s1-f5.png"]);
+
+      await daemon.close();
+      const afterShutdown = fs.existsSync(framesDir) ? fs.readdirSync(framesDir) : [];
+      assert.deepEqual(afterShutdown, []);
+    } finally {
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("hibernates oldest idle session at maxActiveSessions=6 and transparently resumes s1", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-hib-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    for (let i = 1; i <= 7; i++) {
+      fs.writeFileSync(path.join(rootDir, `p${i}.html`), `<h1>Page ${i}</h1>`);
+    }
+    fs.writeFileSync(path.join(rootDir, "p1-sub.html"), "<h1>Page 1 Sub</h1>");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      maxActiveSessions: 6,
+      browserController: fakeBrowser,
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const openedIds = [];
+      for (let i = 1; i <= 6; i++) {
+        const res = await client.openSession({
+          root: rootDir,
+          path: `p${i}.html`,
+          width: 400,
+          height: 300,
+          dpr: 1,
+          allowExternal: false
+        });
+        openedIds.push(res.sessionId);
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.deepEqual(openedIds, ["s1", "s2", "s3", "s4", "s5", "s6"]);
+
+      // Mutate s1 metadata (history, zoom, theme) before touching s2..s6 so s1 stays oldest.
+      await client.navigate("s1", { action: "path", path: "p1-sub.html" });
+      await client.zoom("s1", 150);
+      await client.theme("s1", "dark");
+      await new Promise((r) => setTimeout(r, 5));
+
+      for (const sid of ["s2", "s3", "s4", "s5", "s6"]) {
+        await client.mouse(sid, { type: "move", x: 1, y: 1 });
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      const healthBefore = await client.health();
+      assert.equal(healthBefore.activeSessions, 6);
+
+      // Opening s7 must hibernate s1 (oldest idle) and retain activeSessions === 6.
+      const s7 = await client.openSession({
+        root: rootDir,
+        path: "p7.html",
+        width: 400,
+        height: 300,
+        dpr: 1,
+        allowExternal: false
+      });
+      assert.equal(s7.sessionId, "s7");
+      assert.equal(fakeBrowser.created[0].closed, true, "s1 CDP page must be closed when hibernated");
+
+      const healthAfter7 = await client.health();
+      assert.equal(healthAfter7.activeSessions, 6);
+
+      const s1Poll = await client.nextFrame("s1", { after: 999, timeout: 1000 });
+      assert.equal(s1Poll.hibernated, true);
+      assert.equal(s1Poll.changed, false);
+      assert.equal(s1Poll.currentPath, "p1-sub.html");
+      assert.equal(s1Poll.canGoBack, true);
+
+      // Resuming s1 re-creates its page with retained metadata and hibernates s2 (next oldest).
+      const resumed = await client.resume("s1");
+      assert.equal(resumed.ok, true);
+      assert.equal(resumed.currentPath, "p1-sub.html");
+      assert.equal(resumed.canGoBack, true);
+      assert.ok(resumed.seq > s1Poll.seq, "seq must advance monotonically across hibernation");
+
+      const recreated = fakeBrowser.created[fakeBrowser.created.length - 1];
+      assert.equal(recreated.sessionId, "s1");
+      assert.equal(recreated.zoomPercent, 150);
+      assert.equal(recreated.colorScheme, "dark");
+      assert.ok(recreated.navigatedUrls[0].endsWith("/p1-sub.html"));
+
+      assert.equal(fakeBrowser.created[1].closed, true, "s2 CDP page must be closed when s1 resumes");
+      const healthAfterResume = await client.health();
+      assert.equal(healthAfterResume.activeSessions, 6);
+
+      // Back navigation after resume uses retained history.
+      const back = await client.navigate("s1", { action: "back" });
+      assert.equal(back.ok, true);
+      assert.equal(back.currentPath, "p1.html");
+      assert.equal(back.canGoForward, true);
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("extends idle grace on mark-external-browser while expiring regular idle sessions", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-grace-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "a.html"), "<h1>A</h1>");
+    fs.writeFileSync(path.join(rootDir, "b.html"), "<h1>B</h1>");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: fakeBrowser,
+      idleTimeoutMs: 120,
+      browserGraceMs: 900
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const s1 = await client.openSession({ root: rootDir, path: "a.html", width: 320, height: 240, dpr: 1 });
+      const s2 = await client.openSession({ root: rootDir, path: "b.html", width: 320, height: 240, dpr: 1 });
+      const marked = await client.markExternalBrowser(s2.sessionId);
+      assert.equal(marked.ok, true);
+      assert.equal(marked.previewUrl, s2.previewUrl);
+      assert.equal(marked.expiresInMs, 900);
+
+      // After idleTimeoutMs passes (but well before browserGraceMs), s1 is closed while s2 stays alive.
+      await new Promise((r) => setTimeout(r, 260));
+      assert.equal(fakeBrowser.created[0].closed, true, "regular idle session s1 should expire");
+      assert.equal(fakeBrowser.created[1].closed, false, "external-browser session s2 should stay alive");
+
+      const h = await client.health();
+      assert.equal(h.activeSessions, 1);
+
+      const s1Closed = await client.stat(s1.sessionId).catch((err) => err);
+      assert.ok(s1Closed instanceof Error && s1Closed.status === 404);
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports all control endpoints, AbortSignal, media fetch, and --ensure lockfile CLI", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-api-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "index.html"), "<h1>Index</h1>");
+    fs.writeFileSync(path.join(rootDir, "other.html"), "<h1>Other</h1>");
+    fs.writeFileSync(path.join(rootDir, "pic.png"), makeTestPng(32, 16));
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: fakeBrowser,
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const opened = await client.openSession({
+        root: rootDir,
+        path: "index.html",
+        width: 500,
+        height: 400,
+        dpr: 1,
+        allowExternal: false
+      });
+      const id = opened.sessionId;
+      assert.equal(opened.colorScheme, "light");
+      assert.equal(opened.zoomPercent, 100);
+
+      const resized = await client.resize(id, { width: 640, height: 480, dpr: 2 });
+      assert.equal(resized.ok, true);
+      assert.equal(resized.width, 640);
+      assert.equal(resized.height, 480);
+
+      const mouseRes = await client.mouse(id, { type: "down", button: "left", buttons: 1, x: 10, y: 20, clickCount: 1, modifiers: 0 });
+      assert.equal(mouseRes.cursor, "pointer");
+
+      assert.deepEqual(await client.wheel(id, { x: 10, y: 20, deltaX: 0, deltaY: 120, modifiers: 0 }), { ok: true });
+      assert.deepEqual(await client.key(id, { type: "down", key: "a", code: "KeyA", text: "a", modifiers: 0 }), { ok: true });
+      assert.deepEqual(await client.copy(id), { ok: true, text: "selected sample" });
+
+      const zoomed = await client.zoom(id, 125);
+      assert.equal(zoomed.zoomPercent, 125);
+
+      const themed = await client.theme(id, "dark");
+      assert.equal(themed.colorScheme, "dark");
+
+      const policy = await client.policy(id, true);
+      assert.equal(policy.allowExternal, true);
+
+      const navMd = await client.navigate(id, { action: "path", path: "README.md" });
+      assert.equal(navMd.markdownPath, "README.md");
+
+      const navOther = await client.navigate(id, { action: "path", path: "other.html" });
+      assert.equal(navOther.currentPath, "other.html");
+      assert.equal(navOther.canGoBack, true);
+
+      // Simulate external click and markdown link surfaced on next-frame.
+      const page = fakeBrowser.created[0];
+      page.emitExternalClick("https://example.org/help");
+      const extPoll = await client.nextFrame(id, { after: navOther.seq, timeout: 1000 });
+      assert.equal(extPoll.externalClickUrl, "https://example.org/help");
+
+      page.emitMarkdownLink("docs/guide.md");
+      const mdPoll = await client.nextFrame(id, { after: navOther.seq, timeout: 1000 });
+      assert.equal(mdPoll.markdownPath, "docs/guide.md");
+
+      // AbortSignal cancels long-polling nextFrame cleanly.
+      const ac = new AbortController();
+      const pendingPoll = client.nextFrame(id, { after: navOther.seq, timeout: 20_000, signal: ac.signal });
+      setTimeout(() => ac.abort(), 30);
+      await assert.rejects(() => pendingPoll, /abort/i);
+
+      // stat detects on-disk modification.
+      const s1 = await client.stat(id);
+      assert.equal(s1.ok, true);
+      assert.equal(s1.changed, false);
+      fs.writeFileSync(path.join(rootDir, "other.html"), "<h1>Other Modified Longer</h1>");
+      const s2 = await client.stat(id);
+      assert.equal(s2.changed, true);
+
+      const reloaded = await client.reload(id, { clearCache: true });
+      assert.equal(reloaded.ok, true);
+
+      assert.deepEqual(await client.pause(id), { ok: true, hibernated: false });
+      const resumed = await client.resume(id);
+      assert.equal(resumed.ok, true);
+
+      const media = await client.fetchMedia({ root: rootDir, path: "pic.png" });
+      assert.equal(media.width, 32);
+      assert.equal(media.height, 16);
+      assert.equal(media.mime, "image/png");
+
+      assert.deepEqual(await client.close(id), { ok: true });
+      assert.equal(fakeBrowser.created[0].closed, true);
+    } finally {
+      await daemon.close();
+    }
+
+    // Verify CLI --ensure spawns detached daemon, writes 0600 lockfile, and reuses on second call.
+    const cliLock = path.join(tmpDir, "cli-daemon.json");
+    const scriptPath = path.join(process.cwd(), "my-files", "mods", "my-files", "html-preview-daemon.mjs");
+    const runEnsure = () =>
+      new Promise((resolve, reject) => {
+        execFile(process.execPath, [scriptPath, "--ensure", cliLock], { timeout: 10_000 }, (err, stdout, stderr) => {
+          if (err) reject(new Error(stderr || err.message));
+          else resolve(JSON.parse(stdout.trim()));
+        });
+      });
+
+    try {
+      const info1 = await runEnsure();
+      assert.equal(info1.version, DAEMON_VERSION);
+      assert.ok(info1.pid > 0 && info1.port > 0 && info1.token);
+
+      if (process.platform !== "win32") {
+        const mode = fs.statSync(cliLock).mode & 0o777;
+        assert.equal(mode, 0o600);
+      }
+
+      const info2 = await runEnsure();
+      assert.equal(info2.pid, info1.pid);
+      assert.equal(info2.token, info1.token);
+
+      const cliClient = createHtmlPreviewClient({ port: info1.port, token: info1.token });
+      const h = await cliClient.health();
+      assert.equal(h.ok, true);
+      assert.equal(h.version, DAEMON_VERSION);
+      assert.deepEqual(await cliClient.shutdown(true), { ok: true });
+      await new Promise((r) => setTimeout(r, 150));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("opens a factory.html-like fixture, clicks presets, drags range past right edge, copies selection, and cleans frames on shutdown", async (t) => {
+    const browserPath = findBrowserBinary();
+    if (!browserPath) {
+      t.skip("No local Chromium browser binary available");
+      return;
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-e2e-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    const fixtureHtml = `<!doctype html>
+<html lang="vi">
+<head><meta charset="utf-8"><title>Factory Fixture</title></head>
+<body style="margin:0;padding:16px;font-family:sans-serif">
+  <h1 id="headline">Scenario: Default</h1>
+  <button id="btnA" type="button">A · Bán ít hơn 10%</button>
+  <button id="btnB" type="button">B · Giảm giá 10%</button>
+  <div style="margin-top:16px">
+    <input id="slider" type="range" min="0" max="100" value="20" style="width:200px">
+    <span id="sliderVal">20</span>
+  </div>
+  <p id="copyTarget">Copyable KPI text</p>
+  <script>
+    const headline = document.getElementById("headline");
+    const slider = document.getElementById("slider");
+    const sliderVal = document.getElementById("sliderVal");
+    document.getElementById("btnA").addEventListener("click", () => {
+      headline.textContent = "Scenario: A";
+      slider.value = "10";
+      sliderVal.textContent = "10";
+    });
+    document.getElementById("btnB").addEventListener("click", () => {
+      headline.textContent = "Scenario: B";
+      slider.value = "50";
+      sliderVal.textContent = "50";
+    });
+    slider.addEventListener("input", () => {
+      sliderVal.textContent = slider.value;
+    });
+  </script>
+</body>
+</html>`;
+    fs.writeFileSync(path.join(rootDir, "factory.html"), fixtureHtml, "utf8");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const realController = new BrowserController({ frameDir: null });
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: realController,
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const opened = await client.openSession({
+        root: rootDir,
+        path: "factory.html",
+        width: 800,
+        height: 600,
+        dpr: 1,
+        allowExternal: false
+      });
+      const id = opened.sessionId;
+      const initialBytes = fs.readFileSync(path.join(framesDir, path.posix.basename(opened.framePath)));
+      assert.ok(initialBytes.length > 0);
+      assert.match(opened.framePath, /\.png$/);
+
+      const page = [...realController._sessions][0];
+      const getRect = (sel) =>
+        page._eval(
+          `(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`
+        );
+
+      const clickSelector = async (sel) => {
+        const r = await getRect(sel);
+        const cx = Math.round(r.x + r.w / 2);
+        const cy = Math.round(r.y + r.h / 2);
+        await client.mouse(id, { type: "down", button: "left", buttons: 1, x: cx, y: cy, clickCount: 1, modifiers: 0 });
+        await client.mouse(id, { type: "up", button: "left", buttons: 0, x: cx, y: cy, clickCount: 1, modifiers: 0 });
+      };
+
+      await clickSelector("#btnA");
+      assert.equal(await page._eval(`document.getElementById("headline").textContent`), "Scenario: A");
+      await clickSelector("#btnB");
+      assert.equal(await page._eval(`document.getElementById("headline").textContent`), "Scenario: B");
+
+      // Drag slider well past its right edge.
+      const sr = await getRect("#slider");
+      const startX = Math.round(sr.x + sr.w * 0.25);
+      const midY = Math.round(sr.y + sr.h / 2);
+      const pastRightX = Math.round(sr.x + sr.w + 80);
+      await client.mouse(id, { type: "down", button: "left", buttons: 1, x: startX, y: midY, clickCount: 1, modifiers: 0 });
+      await client.mouse(id, { type: "move", button: "left", buttons: 1, x: pastRightX, y: midY, clickCount: 1, modifiers: 0 });
+      await client.mouse(id, { type: "up", button: "left", buttons: 0, x: pastRightX, y: midY, clickCount: 1, modifiers: 0 });
+
+      assert.equal(await page._eval(`document.getElementById("slider").value`), "100");
+      assert.equal(await page._eval(`document.getElementById("sliderVal").textContent`), "100");
+
+      const updated = await client.nextFrame(id, { after: opened.seq, timeout: 3000 });
+      assert.equal(updated.changed, true);
+      const updatedBytes = fs.readFileSync(path.join(framesDir, path.posix.basename(updated.framePath)));
+      assert.equal(updatedBytes.equals(initialBytes), false, "frame bytes must change after interaction");
+
+      await page._eval(`(() => { const range = document.createRange(); range.selectNodeContents(document.getElementById("copyTarget")); const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range); })()`);
+      const copied = await client.copy(id);
+      assert.equal(copied.text, "Copyable KPI text");
+
+      await daemon.close();
+      const leftover = fs.existsSync(framesDir) ? fs.readdirSync(framesDir) : [];
+      assert.deepEqual(leftover, []);
+    } finally {
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
