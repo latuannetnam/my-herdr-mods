@@ -99,10 +99,23 @@ function sanitizeFilenameToken(value) {
   return String(value ?? "0").replace(/[^a-zA-Z0-9._-]/g, "_") || "0";
 }
 
-function isInsideRoot(realRoot, realTarget, platform = process.platform) {
+export function isInsideRoot(
+  realRoot,
+  realTarget,
+  platform = process.platform,
+  { caseInsensitive = platform === "win32" } = {}
+) {
   const pathMod = platform === "win32" ? path.win32 : path;
-  const normRoot = platform === "win32" ? realRoot.toLowerCase() : realRoot;
-  const normTarget = platform === "win32" ? realTarget.toLowerCase() : realTarget;
+  if (!caseInsensitive && platform === "win32") {
+    let resolvedRoot = path.win32.resolve(realRoot).replace(/[\\/]+$/, "");
+    if (/^[a-zA-Z]:$/.test(resolvedRoot)) resolvedRoot += "\\";
+    const resolvedTarget = path.win32.resolve(realTarget);
+    if (resolvedTarget === resolvedRoot) return false;
+    const prefix = resolvedRoot.endsWith("\\") ? resolvedRoot : `${resolvedRoot}\\`;
+    return resolvedTarget.startsWith(prefix);
+  }
+  const normRoot = caseInsensitive ? realRoot.toLowerCase() : realRoot;
+  const normTarget = caseInsensitive ? realTarget.toLowerCase() : realTarget;
   const rel = pathMod.relative(normRoot, normTarget);
   if (!rel) return false;
   if (rel === "..") return false;
@@ -260,6 +273,10 @@ function buildRemoteScript(mode, maxAssetBytes = DEFAULT_MAX_ASSET_BYTES) {
     '  echo "ERR:NOT_FOUND" >&2',
     "  exit 44",
     "fi",
+    'if [ ! -r "$cur" ]; then',
+    '  echo "ERR:IO:unreadable" >&2',
+    "  exit 45",
+    "fi",
     'size=$(wc -c < "$cur" | tr -d "[:space:]")',
     'mtime=$(stat -c "%Y" "$cur" 2>/dev/null || stat -f "%m" "$cur" 2>/dev/null || echo 0)',
     ...(isRead
@@ -268,15 +285,16 @@ function buildRemoteScript(mode, maxAssetBytes = DEFAULT_MAX_ASSET_BYTES) {
           '  printf "ERR:TOO_LARGE:%s\\n" "$size" >&2',
           "  exit 41",
           "fi",
-          'printf "SIZE:%s\\nMTIME:%s\\n" "$size" "$mtime"',
           "if command -v base64 >/dev/null 2>&1; then",
-          '  base64 < "$cur" | tr -d "\\r\\n"',
+          '  b64=$(base64 < "$cur") || { echo "ERR:IO:base64_failed" >&2; exit 45; }',
           "elif command -v openssl >/dev/null 2>&1; then",
-          '  openssl base64 -A -in "$cur"',
+          '  b64=$(openssl base64 -A -in "$cur") || { echo "ERR:IO:base64_failed" >&2; exit 45; }',
           "else",
           '  echo "ERR:NO_BASE64" >&2',
           "  exit 46",
-          "fi"
+          "fi",
+          'printf "SIZE:%s\\nMTIME:%s\\n" "$size" "$mtime"',
+          'printf "%s" "$b64" | tr -d "\\r\\n"'
         ]
       : ['printf "SIZE:%s\\nMTIME:%s\\n" "$size" "$mtime"'])
   ].join("\n");
@@ -343,6 +361,12 @@ function parseRemoteResponse(stdout, expectBody, maxAssetBytes) {
   const body = b64Clean ? Buffer.from(b64Clean, "base64") : Buffer.alloc(0);
   if (body.length > maxAssetBytes) {
     throw makeHttpError(413, `Asset exceeds maximum size of ${maxAssetBytes} bytes`);
+  }
+  if (body.length !== size) {
+    throw makeHttpError(
+      502,
+      `Remote asset truncated or size mismatch (expected ${size} bytes, got ${body.length})`
+    );
   }
   return { size: body.length, mtimeKey, body };
 }
@@ -533,14 +557,18 @@ export class SessionAssetServer {
   async _withRemoteSlot(fn) {
     if (this._remoteActive >= this._maxRemoteConcurrency) {
       await new Promise((resolve) => this._remoteWaiters.push(resolve));
+    } else {
+      this._remoteActive++;
     }
-    this._remoteActive++;
     try {
       return await fn();
     } finally {
-      this._remoteActive--;
       const next = this._remoteWaiters.shift();
-      if (next) next();
+      if (next) {
+        next();
+      } else {
+        this._remoteActive--;
+      }
     }
   }
 
@@ -584,7 +612,12 @@ export class SessionAssetServer {
     return norm.relPath;
   }
 
-  async _resolveLocalPath(fsRoot, relPath, platform = process.platform) {
+  async _resolveLocalPath(
+    fsRoot,
+    relPath,
+    platform = process.platform,
+    { caseInsensitive = platform === "win32" } = {}
+  ) {
     const pathMod = platform === "win32" ? path.win32 : path;
     let realRoot;
     try {
@@ -607,7 +640,7 @@ export class SessionAssetServer {
       throw err;
     }
 
-    if (!isInsideRoot(realRoot, realTarget, platform)) {
+    if (!isInsideRoot(realRoot, realTarget, platform, { caseInsensitive })) {
       throw makeHttpError(403, "Access denied: path escapes workspace root");
     }
 
@@ -674,7 +707,12 @@ export class SessionAssetServer {
     } else if (this._isWsl) {
       try {
         const uncRoot = toWslUncPath(this._wslDistro, this._root);
-        const { realTarget, st } = await this._resolveLocalPath(uncRoot, cleanRel, "win32");
+        const { realTarget, st } = await this._resolveLocalPath(
+          uncRoot,
+          cleanRel,
+          "win32",
+          { caseInsensitive: false }
+        );
         if (st.size > this._maxAssetBytes) {
           throw makeHttpError(413, `Asset exceeds maximum size of ${this._maxAssetBytes} bytes`);
         }
@@ -725,7 +763,12 @@ export class SessionAssetServer {
     if (this._isWsl) {
       try {
         const uncRoot = toWslUncPath(this._wslDistro, this._root);
-        const { st } = await this._resolveLocalPath(uncRoot, cleanRel, "win32");
+        const { st } = await this._resolveLocalPath(
+          uncRoot,
+          cleanRel,
+          "win32",
+          { caseInsensitive: false }
+        );
         return { mtimeKey: `${Math.trunc(st.mtimeMs)}-${st.size}`, size: st.size };
       } catch (err) {
         if (err?.statusCode === 403) throw err;

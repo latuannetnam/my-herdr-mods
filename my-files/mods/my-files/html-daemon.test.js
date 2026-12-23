@@ -20,6 +20,7 @@ import {
 import {
   buildRemoteReadScript,
   buildRemoteStatScript,
+  isInsideRoot,
   resolveJailRoot,
   wrapSvgDocument,
   SessionAssetServer,
@@ -1455,6 +1456,181 @@ describe("SessionAssetServer (remote POSIX hc proxy)", () => {
       () => server.readAsset("index.html"),
       /remote windows.*deferred.*v1/i
     );
+  });
+
+  it("never exceeds maxRemoteConcurrency when new requests arrive during slot handoff", async () => {
+    let active = 0;
+    let maxActive = 0;
+    const resolvers = new Map();
+
+    const hcExecImpl = (_cmd, args) => {
+      const rel = args[9];
+      active++;
+      if (active > maxActive) maxActive = active;
+      return new Promise((resolve) => {
+        resolvers.set(rel, () => {
+          active--;
+          const body = Buffer.from(`ok:${rel}`);
+          resolve({
+            code: 0,
+            stdout: `SIZE:${body.length}\nMTIME:1700000000\n${body.toString("base64")}`,
+            stderr: ""
+          });
+        });
+      });
+    };
+
+    const server = new SessionAssetServer({
+      root: "/home/demo/project",
+      on: "remote-box",
+      maxRemoteConcurrency: 4,
+      hcExecImpl
+    });
+
+    const p1 = server.readAsset("a1.txt");
+    const p2 = server.readAsset("a2.txt");
+    const p3 = server.readAsset("a3.txt");
+    const p4 = server.readAsset("a4.txt");
+    const p5 = server.readAsset("a5.txt");
+    const p6 = server.readAsset("a6.txt");
+    assert.equal(active, 4);
+    assert.equal(resolvers.size, 4);
+
+    // Finish a1 (deletes key) and launch a7/a8 across the exact microtask handoff window.
+    const resolveA1 = resolvers.get("a1.txt");
+    resolvers.delete("a1.txt");
+    resolveA1();
+    const p7 = server.readAsset("a7.txt");
+    let p8;
+    await Promise.resolve();
+    p8 = server.readAsset("a8.txt");
+    let p9;
+    await Promise.resolve();
+    p9 = server.readAsset("a9.txt");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(active, 4);
+    assert.equal(maxActive, 4);
+
+    // Drain all remaining requests while injecting a10 mid-handoff.
+    let p10;
+    while (resolvers.size > 0 || p10 === undefined) {
+      for (const [k, fn] of [...resolvers.entries()]) {
+        resolvers.delete(k);
+        fn();
+        if (!p10) p10 = server.readAsset("a10.txt");
+      }
+      await new Promise((r) => setImmediate(r));
+    }
+
+    const results = await Promise.all([p1, p2, p3, p4, p5, p6, p7, p8, p9, p10]);
+    assert.equal(results.length, 10);
+    assert.equal(maxActive, 4);
+    assert.equal(active, 0);
+  });
+
+  it("enforces case-sensitive containment for WSL2 UNC paths", () => {
+    assert.equal(
+      isInsideRoot(
+        "\\\\wsl.localhost\\Ubuntu\\home\\demo\\repo",
+        "\\\\wsl.localhost\\Ubuntu\\home\\demo\\Repo\\secret.txt",
+        "win32",
+        { caseInsensitive: false }
+      ),
+      false
+    );
+    assert.equal(
+      isInsideRoot(
+        "\\\\wsl.localhost\\Ubuntu\\home\\demo\\repo",
+        "\\\\wsl.localhost\\Ubuntu\\home\\demo\\repo\\..\\Repo\\secret.txt",
+        "win32",
+        { caseInsensitive: false }
+      ),
+      false
+    );
+    assert.equal(
+      isInsideRoot(
+        "\\\\wsl.localhost\\Ubuntu\\home\\demo\\repo",
+        "\\\\wsl.localhost\\Ubuntu\\home\\demo\\repo\\docs\\ok.html",
+        "win32",
+        { caseInsensitive: false }
+      ),
+      true
+    );
+    assert.equal(
+      isInsideRoot(
+        "/home/demo/repo",
+        "/home/demo/Repo/secret.txt",
+        "linux",
+        { caseInsensitive: false }
+      ),
+      false
+    );
+  });
+
+  it("rejects truncated remote responses with 502 without caching and propagates pure-POSIX base64 failure", async () => {
+    const validBody = Buffer.from("hello world", "utf8");
+    let calls = 0;
+    let returnValid = false;
+
+    const server = new SessionAssetServer({
+      root: "/home/demo/project",
+      on: "remote-box",
+      hcExecImpl: async () => {
+        calls++;
+        if (!returnValid) {
+          // Claims SIZE:11 but delivers empty base64 body (e.g. truncated/failed pipe)
+          return { code: 0, stdout: "SIZE:11\nMTIME:1700000300\n", stderr: "" };
+        }
+        return {
+          code: 0,
+          stdout: `SIZE:${validBody.length}\nMTIME:1700000301\n${validBody.toString("base64")}`,
+          stderr: ""
+        };
+      }
+    });
+
+    await assert.rejects(
+      () => server.readAsset("truncated.txt"),
+      (err) => err?.statusCode === 502 && /mismatch|truncated/i.test(err.message)
+    );
+    assert.equal(calls, 1);
+
+    // Must not have been cached: next call re-fetches and succeeds
+    returnValid = true;
+    const ok = await server.readAsset("truncated.txt");
+    assert.equal(calls, 2);
+    assert.equal(ok.body.equals(validBody), true);
+
+    // Pure-POSIX fallback must fail with ERR:IO instead of exit 0 empty body when base64 fails
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-posix-b64fail-"));
+    const rootDir = path.join(baseDir, "repo");
+    const posixBin = path.join(baseDir, "posix-bin");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.mkdirSync(posixBin, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "sample.txt"), "non-empty");
+    for (const tool of ["sh", "ls", "wc", "tr", "stat", "readlink", "cat"]) {
+      for (const dir of (process.env.PATH || "/usr/bin:/bin").split(":")) {
+        const cand = path.join(dir, tool);
+        if (fs.existsSync(cand) && !fs.existsSync(path.join(posixBin, tool))) {
+          fs.symlinkSync(cand, path.join(posixBin, tool));
+          break;
+        }
+      }
+    }
+    const failingB64 = path.join(posixBin, "base64");
+    fs.writeFileSync(failingB64, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    try {
+      const res = await runLocalSh(
+        buildRemoteReadScript(),
+        [rootDir, "sample.txt"],
+        { ...process.env, PATH: posixBin }
+      );
+      assert.notEqual(res.code, 0, "base64 failure must not exit 0");
+      assert.match(res.stderr, /ERR:IO/);
+      assert.equal(res.stdout, "");
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
   });
 
   it("executes POSIX read and stat scripts directly via sh (with python3 and pure-POSIX fallback)", async (t) => {
