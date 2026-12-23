@@ -1,8 +1,11 @@
 const MAX_TEXT_CHARS = 400000;
 const MD_EXT_RE = /\.(md|markdown|mdx)$/i;
+const MERMAID_EXT_RE = /\.(mmd|mermaid)$/i;
 const HTML_EXT_RE = /\.html?$/i;
 const SVG_EXT_RE = /\.svg$/i;
 const RASTER_IMAGE_EXT_RE = /\.(png|jpe?g)$/i;
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const EXTERNAL_URL_RE = /^(https?:\/\/|mailto:)/i;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const WIN_DRIVE_RE = /^\/?[a-zA-Z]:/;
@@ -14,6 +17,10 @@ export const IMAGE_ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400];
 
 export function isMarkdownPath(path) {
   return typeof path === "string" && MD_EXT_RE.test(path);
+}
+
+export function isMermaidPath(path) {
+  return typeof path === "string" && MERMAID_EXT_RE.test(path);
 }
 
 export function isHtmlPath(path) {
@@ -30,10 +37,37 @@ export function isRasterImagePath(path) {
 
 export function classifyPreviewKind(path) {
   if (isMarkdownPath(path)) return "markdown";
+  if (isMermaidPath(path)) return "mermaid";
   if (isHtmlPath(path)) return "html";
   if (isSvgPath(path)) return "svg";
   if (isRasterImagePath(path)) return "image";
   return "text";
+}
+
+export function hasMermaidFence(text) {
+  if (typeof text !== "string" || !text) return false;
+  let openFence = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (openFence) {
+      const closeMatch = FENCE_CLOSE_RE.exec(line);
+      if (closeMatch && closeMatch[1][0] === openFence.char && closeMatch[1].length >= openFence.len) {
+        openFence = null;
+      }
+      continue;
+    }
+    const openMatch = FENCE_OPEN_RE.exec(line);
+    if (!openMatch) continue;
+    const fence = openMatch[1];
+    const char = fence[0];
+    const info = openMatch[2];
+    if (char === "`" && info.includes("`")) continue;
+    const firstToken = info.trim().split(/\s+/)[0];
+    if (firstToken && firstToken.toLowerCase() === "mermaid") {
+      return true;
+    }
+    openFence = { char, len: fence.length };
+  }
+  return false;
 }
 
 export function clampZoom(value, steps) {
@@ -619,9 +653,10 @@ export function buildPreviewProps({
   on = null,
   allowExternal = false,
   colorScheme = "light",
-  zoomPercent = 100
+  zoomPercent = 100,
+  mermaidMarkdown = false
 } = {}) {
-  return {
+  const props = {
     previewMode: mode,
     root,
     path,
@@ -630,6 +665,10 @@ export function buildPreviewProps({
     colorScheme: colorScheme === "dark" ? "dark" : "light",
     zoomPercent: Number.isFinite(zoomPercent) ? zoomPercent : 100
   };
+  if (mermaidMarkdown) {
+    props.mermaidMarkdown = true;
+  }
+  return props;
 }
 
 export function resolveShortcutAction(event, isOverlayWindow = false) {

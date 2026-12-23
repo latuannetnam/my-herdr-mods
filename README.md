@@ -8,7 +8,7 @@ Each mod folder is laid out like `~/.config/herdr-app` (without a `layouts/` fol
 
 | Mod | Description | Install Prompt |
 | --- | --- | --- |
-| [**my-files**](my-files/) | Lazy file browser for the focused pane's folder with native GPUI Markdown (`TextView.markdown`), interactive local/remote HTML & SVG preview (via a loopback Node + headless Edge/Chrome daemon with offline-by-default CSP, split panes, and overlay window), native PNG/JPEG viewing (`Fit \| 100%`, zoom/pan, checkerboard), live reload, and clickable links. | `Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/latuannetnam/my-herdr-mods--my-files` |
+| [**my-files**](my-files/) | Lazy file browser for the focused pane's folder with native GPUI Markdown (`TextView.markdown`), interactive Mermaid diagram preview (`.md` with Mermaid fences and `.mmd`/`.mermaid` with per-diagram zoom/pan/Focus Modal), interactive local/remote HTML & SVG preview (via a loopback Node + headless Edge/Chrome daemon with offline-by-default CSP, split panes, and overlay window), native PNG/JPEG viewing (`Fit \| 100%`, zoom/pan, checkerboard), live reload, and clickable links. | `Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/latuannetnam/my-herdr-mods--my-files` |
 | [**agent-quota**](agent-quota/) | AGY and Codex quota pills, a live context meter for the focused AGY or Codex chat, and a tabbed Quota Hub popup (`All \| AGY \| Codex`). See the [recipe](agent-quota/RECIPE.md) for context hook setup. | `Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/latuannetnam/my-herdr-mods--agent-quota` |
 | [**file-transfer**](file-transfer/) | Standalone WinSCP-style dual-pane file browser and persistent transfer queue (`Local ↔ Remote`, `Remote ↔ Remote` RAM relay, `Local ↔ Local`) with streaming SHA-256 verification, `.herdr-part` Pause/Resume, conflict resolution, and optional `agent-quota`/`my-files` hooks. | `Read ~/.config/herdr-app/AGENTS.md, then add this mod: herdr.dev/mods/latuannetnam/my-herdr-mods--file-transfer` |
 
@@ -42,7 +42,7 @@ my-herdr-mods/
 All mods include zero-dependency Node.js (`node:test`) unit/integration test suites:
 
 ```sh
-node --test my-files/mods/my-files/helpers.test.js my-files/mods/my-files/html-daemon.test.js agent-quota/mods/agent-quota/helpers.test.js file-transfer/mods/file-transfer/helpers.test.js file-transfer/mods/file-transfer/daemon.test.js
+node --test my-files/mods/my-files/helpers.test.js my-files/mods/my-files/markdown-mermaid.test.js my-files/mods/my-files/html-daemon.test.js agent-quota/mods/agent-quota/helpers.test.js file-transfer/mods/file-transfer/helpers.test.js file-transfer/mods/file-transfer/daemon.test.js
 herdr-app check my-files/mods/my-files
 herdr-app check agent-quota/mods/agent-quota
 herdr-app check file-transfer/mods/file-transfer

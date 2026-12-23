@@ -883,6 +883,7 @@ export class PageSession {
     height = 600,
     dpr = 1,
     allowExternal = false,
+    renderMarkdownDocs = false,
     colorScheme = "light",
     zoomPercent = 100,
     frameDir = null,
@@ -907,6 +908,7 @@ export class PageSession {
     this._height = Math.max(1, Math.round(Number(height) || 600));
     this._dpr = Math.min(2, Math.max(1, Number(dpr) || 1));
     this._allowExternal = Boolean(allowExternal);
+    this._renderMarkdownDocs = Boolean(renderMarkdownDocs);
     this._colorScheme = colorScheme === "dark" ? "dark" : "light";
     this._zoomPercent = clampZoom(zoomPercent, HTML_ZOOM_STEPS);
     this._frameDir = frameDir;
@@ -1155,7 +1157,7 @@ export class PageSession {
         const originParsed = new URL(this._sessionOrigin);
         if (parsed.origin === originParsed.origin) {
           const relPath = safeDecodePath(parsed.pathname).replace(/^\/+/, "");
-          if (isMarkdownPath(relPath)) {
+          if (!this._renderMarkdownDocs && isMarkdownPath(relPath)) {
             this._onMarkdownLink?.(relPath);
           }
           return;
@@ -1237,7 +1239,7 @@ export class PageSession {
           const originParsed = new URL(this._sessionOrigin);
           if (parsed.origin === originParsed.origin) {
             const relPath = safeDecodePath(parsed.pathname).replace(/^\/+/, "");
-            if (isMarkdownPath(relPath)) {
+            if (!this._renderMarkdownDocs && isMarkdownPath(relPath)) {
               await fail();
               this._onMarkdownLink?.(relPath);
               return;
@@ -1483,6 +1485,30 @@ export class PageSession {
     ack();
   }
 
+  async _waitForMermaidReady(timeoutMs = 6000) {
+    const epoch = this._stateEpoch;
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+    while (!this._paused && !this._closed && epoch === this._stateEpoch) {
+      let ready;
+      try {
+        ready = await this._eval(
+          'typeof window.__herdrMermaidReady === "undefined" ? null : Boolean(window.__herdrMermaidReady)'
+        );
+      } catch {
+        return;
+      }
+      if (ready !== false) {
+        return;
+      }
+      if (Date.now() >= deadline) {
+        return;
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    }
+  }
+
   async navigate(url) {
     this._resetBlocked();
     this._draggingButtons = 0;
@@ -1500,8 +1526,12 @@ export class PageSession {
     }
     await this._applyZoomToCurrentDoc();
     const meta = await this._readPageMeta();
-    if (!this._paused) {
-      await this.captureLosslessPng().catch(() => {});
+    if (!this._paused && !this._closed) {
+      const epoch = this._stateEpoch;
+      await this._waitForMermaidReady();
+      if (!this._paused && !this._closed && epoch === this._stateEpoch) {
+        await this.captureLosslessPng(epoch).catch(() => {});
+      }
     }
     return meta;
   }
@@ -1520,8 +1550,12 @@ export class PageSession {
     }
     await this._applyZoomToCurrentDoc();
     const meta = await this._readPageMeta();
-    if (!this._paused) {
-      await this.captureLosslessPng().catch(() => {});
+    if (!this._paused && !this._closed) {
+      const epoch = this._stateEpoch;
+      await this._waitForMermaidReady();
+      if (!this._paused && !this._closed && epoch === this._stateEpoch) {
+        await this.captureLosslessPng(epoch).catch(() => {});
+      }
     }
     return { title: meta.title, currentPath: meta.currentPath };
   }
@@ -1554,8 +1588,12 @@ export class PageSession {
       await this._applyZoomToCurrentDoc();
     }
     const meta = await this._readPageMeta();
-    if (!this._paused) {
-      await this.captureLosslessPng().catch(() => {});
+    if (!this._paused && !this._closed) {
+      const epoch = this._stateEpoch;
+      await this._waitForMermaidReady();
+      if (!this._paused && !this._closed && epoch === this._stateEpoch) {
+        await this.captureLosslessPng(epoch).catch(() => {});
+      }
     }
     return meta;
   }
@@ -1668,6 +1706,22 @@ export class PageSession {
 
   async dispatchKey({ type = "down", key = "", code = "", text = "", modifiers = 0 } = {}) {
     this._clearPostLosslessSuppress();
+    if (type === "down" && key === "Escape") {
+      let consumed = false;
+      try {
+        consumed = (await this._eval(
+          'typeof window.__herdrCloseFocusModal === "function" && Boolean(window.__herdrCloseFocusModal())'
+        )) === true;
+      } catch {
+        consumed = false;
+      }
+      if (consumed) {
+        if (this._draggingButtons === 0) {
+          this._scheduleSettleCapture();
+        }
+        return { consumed: true };
+      }
+    }
     const hasText = type === "down" && typeof text === "string" && text.length > 0;
     const cdpType = type === "up" ? "keyUp" : (hasText ? "keyDown" : "rawKeyDown");
     const params = {
@@ -1690,6 +1744,7 @@ export class PageSession {
     }
     await this._send("Input.dispatchKeyEvent", params);
     this._scheduleSettleCapture();
+    return { consumed: false };
   }
 
   async copySelection() {
@@ -2036,6 +2091,7 @@ export class BrowserController {
     height = 600,
     dpr = 1,
     allowExternal = false,
+    renderMarkdownDocs = false,
     colorScheme = "light",
     zoomPercent = 100,
     onFrame,
@@ -2072,6 +2128,7 @@ export class BrowserController {
       height,
       dpr,
       allowExternal,
+      renderMarkdownDocs,
       colorScheme,
       zoomPercent,
       frameDir: this._frameDir,

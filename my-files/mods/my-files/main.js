@@ -23,8 +23,10 @@ import {
 } from "herdr";
 import {
   isMarkdownPath,
+  isMermaidPath,
   isRasterImagePath,
   classifyPreviewKind,
+  hasMermaidFence,
   isNarrowToolbar,
   mapPointerToCss,
   stepZoom,
@@ -310,6 +312,9 @@ function classifyHtmlError(err) {
   if (err?.code === "NO_BROWSER" || /no local chromium-based browser/i.test(msg)) {
     return { kind: "no_browser", message: msg };
   }
+  if (err?.code === "MERMAID_UNAVAILABLE") {
+    return { kind: "mermaid_unavailable", message: msg };
+  }
   if (/remote windows host preview/i.test(msg)) {
     return { kind: "remote_windows", message: msg };
   }
@@ -395,7 +400,7 @@ export default class Files extends View {
     // Shared preview state across sidebar, pane, and window roles
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
-    this.isMarkdown = false; this.isHtml = false; this.isImage = false; this.viewMode = "preview"; this.rawText = null;
+    this.isMarkdown = false; this.isHtml = false; this.isMermaid = false; this.isMermaidMarkdown = false; this.isImage = false; this.viewMode = "preview"; this.rawText = null;
     this.rawLoading = false; this.rawFilePath = null; this.fileError = null;
     this.hasFileTransfer = false;
     this.lastFtStatusTs = null;
@@ -488,8 +493,10 @@ export default class Files extends View {
       this.file = p.path || "";
       this.currentPath = this.file;
       this.isHtml = isHtmlOrSvg(this.file);
+      this.isMermaid = isMermaidPath(this.file);
       this.isMarkdown = isMarkdownPath(this.file);
-      this.isImage = !this.isHtml && !this.isMarkdown && isRasterImagePath(this.file);
+      this.isMermaidMarkdown = this.isMarkdown && p.mermaidMarkdown === true;
+      this.isImage = !this.usesHtmlPreview() && !this.isMarkdown && isRasterImagePath(this.file);
       if (this.isImage) {
         this.imageFit = p.imageFit !== false;
         this.imageZoom = Number.isFinite(p.zoomPercent) ? clampZoom(p.zoomPercent, IMAGE_ZOOM_STEPS) : 100;
@@ -498,8 +505,11 @@ export default class Files extends View {
       if (typeof checking === "function" && checking()) return;
       if (this.file) {
         this.loadStandaloneRepoRoot(cx);
-        if (this.isHtml) {
+        if (this.usesHtmlPreview()) {
           this.openHtmlSession(cx);
+          if (this.isMermaidMarkdown) {
+            this.loadRawText(this.file, cx);
+          }
         } else if (this.isImage) {
           this.loadImageMedia(cx, { silent: false });
         } else {
@@ -618,9 +628,13 @@ export default class Files extends View {
     return true;
   }
 
+  usesHtmlPreview() {
+    return Boolean(this.isHtml || this.isMermaid || this.isMermaidMarkdown);
+  }
+
   shouldPreviewBeActive() {
     if (this.closing) return false;
-    if (!this.file || !this.isHtml) return false;
+    if (!this.file || !this.usesHtmlPreview()) return false;
     if (this.viewMode !== "preview") return false;
     if (this.fallbackSimpleHtml || this.htmlError) return false;
     if (window()?.visible === false) return false;
@@ -913,6 +927,19 @@ export default class Files extends View {
     const allowExternal = this.allowExternal;
     const colorScheme = this.colorScheme;
     const zoomPercent = this.zoomPercent;
+    const openOpts = {
+      root,
+      path: filePath,
+      on,
+      wslDistro,
+      width,
+      height,
+      dpr,
+      allowExternal,
+      colorScheme,
+      zoomPercent,
+      renderMarkdownDocs: Boolean(this.isMermaidMarkdown)
+    };
 
     cx.spawn(async cx2 => {
       try {
@@ -920,36 +947,14 @@ export default class Files extends View {
         if (this.sessionGen !== expectedGen || this.closing) return;
         let res;
         try {
-          res = await activeClient.openSession({
-            root,
-            path: filePath,
-            on,
-            wslDistro,
-            width,
-            height,
-            dpr,
-            allowExternal,
-            colorScheme,
-            zoomPercent
-          });
+          res = await activeClient.openSession(openOpts);
         } catch (firstErr) {
           if (firstErr?.status === 401) {
             this.daemonClient = null;
             const freshClient = await this.ensureDaemonClient();
             if (this.sessionGen !== expectedGen || this.closing) return;
             activeClient = freshClient;
-            res = await activeClient.openSession({
-              root,
-              path: filePath,
-              on,
-              wslDistro,
-              width,
-              height,
-              dpr,
-              allowExternal,
-              colorScheme,
-              zoomPercent
-            });
+            res = await activeClient.openSession(openOpts);
           } else {
             throw firstErr;
           }
@@ -998,6 +1003,15 @@ export default class Files extends View {
       } catch (err) {
         if (this.sessionGen !== expectedGen || this.closing) return;
         this.htmlError = classifyHtmlError(err);
+        if (
+          this.isMermaidMarkdown &&
+          this.file === filePath &&
+          this.rawText === null &&
+          !this.rawLoading &&
+          !this.fileError
+        ) {
+          this.loadRawText(filePath, cx2);
+        }
       } finally {
         if (this.sessionGen === expectedGen) {
           this.openingHtml = false;
@@ -1084,6 +1098,8 @@ export default class Files extends View {
         };
         this.linkedMarkdownDisplayPath = markdownRelPath;
         this.isHtml = false;
+        this.isMermaid = false;
+        this.isMermaidMarkdown = false;
         this.isImage = false;
         this.isMarkdown = true;
         this.viewMode = "preview";
@@ -1102,6 +1118,8 @@ export default class Files extends View {
     };
     this.linkedMarkdownDisplayPath = markdownRelPath;
     this.isHtml = false;
+    this.isMermaid = false;
+    this.isMermaidMarkdown = false;
     this.isImage = false;
     this.isMarkdown = true;
     this.viewMode = "preview";
@@ -1123,7 +1141,9 @@ export default class Files extends View {
     this.currentPath = ret.currentPath || ret.file;
     this.isMarkdown = false;
     this.isImage = false;
-    this.isHtml = true;
+    this.isMermaid = isMermaidPath(this.file);
+    this.isMermaidMarkdown = false;
+    this.isHtml = isHtmlOrSvg(this.file);
     this.viewMode = "preview";
     if (this.sessionId && this.sessionPaused) {
       this.resumeHtmlSession(cx);
@@ -1268,6 +1288,9 @@ export default class Files extends View {
 
   reloadHtmlSession(cx, clearCache = true) {
     if (this.reloadingHtml) return;
+    if (this.isMermaidMarkdown && clearCache) {
+      this.reloadOpenFile(cx, { preserveOnError: true });
+    }
     if (!this.sessionId || !this.daemonClient) {
       this.openHtmlSession(cx);
       return;
@@ -1662,7 +1685,8 @@ export default class Files extends View {
       on: this.on ?? null,
       allowExternal: this.allowExternal,
       colorScheme: this.colorScheme,
-      zoomPercent: this.isImage ? (this.imageFit ? 100 : this.imageZoom) : this.zoomPercent
+      zoomPercent: this.isImage ? (this.imageFit ? 100 : this.imageZoom) : this.zoomPercent,
+      mermaidMarkdown: this.isMermaidMarkdown
     });
     const extra = {};
     if (this.isImage) extra.imageFit = this.imageFit;
@@ -1717,7 +1741,7 @@ export default class Files extends View {
   }
 
   switchToRawMode(cx) {
-    if (this.isHtml && this.sessionId && !this.sessionPaused) {
+    if (this.usesHtmlPreview() && this.sessionId && !this.sessionPaused) {
       this.pauseHtmlSession(cx);
     }
     this.viewMode = "raw";
@@ -1729,7 +1753,7 @@ export default class Files extends View {
     const displayPath = this.linkedMarkdownReturn
       ? (this.linkedMarkdownDisplayPath || this.file)
       : (this.currentPath || this.file);
-    if (fullPath && (this.rawText === null || this.rawFilePath !== fullPath)) {
+    if (fullPath && (this.isMermaidMarkdown || this.rawText === null || this.rawFilePath !== fullPath)) {
       this.loadRawTextAbsolute(fullPath, cx, displayPath);
     }
     cx.notify();
@@ -1738,9 +1762,33 @@ export default class Files extends View {
   switchToPreviewMode(cx) {
     this.viewMode = "preview";
     this.fallbackSimpleHtml = false;
-    if (this.isHtml) {
+    if (this.usesHtmlPreview()) {
       if (this.sessionId && this.sessionPaused) this.resumeHtmlSession(cx);
       else if (!this.sessionId) this.openHtmlSession(cx);
+    }
+    cx.notify();
+  }
+
+  activateSimpleMarkdownFallback(cx) {
+    const targetPath = this.currentPath || this.file;
+    const knownJailRoot = this.jailRoot || this.repoRoot;
+    const fullPath = resolveFullFilePath(this.root, knownJailRoot, this.currentPath, this.file);
+    this.detachActiveSession({ forcePause: false });
+    this.currentPath = targetPath || "";
+    this.currentPathFromDaemon = false;
+    this.isMermaid = false;
+    this.isMermaidMarkdown = false;
+    this.isHtml = false;
+    this.isMarkdown = true;
+    this.htmlError = null;
+    this.viewMode = "preview";
+    if (fullPath && cx) {
+      this.reloadOpenFile(cx, {
+        preserveOnError: true,
+        allowMermaidPromote: false,
+        fullPath,
+        displayPath: targetPath
+      });
     }
     cx.notify();
   }
@@ -1773,7 +1821,7 @@ export default class Files extends View {
   }
 
   pollRemoteHtmlStat(cx) {
-    if (this.closing || !this.on || !this.isHtml || !this.sessionId || !this.daemonClient) return;
+    if (this.closing || !this.on || !this.usesHtmlPreview() || !this.sessionId || !this.daemonClient) return;
     if (!this.shouldPreviewBeActive() || this.sessionPaused) return;
     const sessionId = this.sessionId;
     const client = this.daemonClient;
@@ -1816,18 +1864,22 @@ export default class Files extends View {
           if (!Array.isArray(changed) || changed.length === 0) break;
           const relevant = changed.some(p => !isInsideDir(p, framesDir));
           if (!relevant) continue;
-          if (this.isHtml && this.viewMode === "preview" && this.shouldPreviewBeActive()) {
+          if (this.usesHtmlPreview() && this.viewMode === "preview" && this.shouldPreviewBeActive()) {
             this.reloadHtmlSession(cx2, true);
           } else if (this.isImage) {
             this.loadImageMedia(cx2, { silent: true });
           } else if (this.isMarkdown || this.viewMode === "raw") {
-            const fullPath = this.linkedMarkdownReturn && this.rawFilePath
-              ? this.rawFilePath
-              : resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, this.currentPath, this.file);
-            const displayPath = this.linkedMarkdownReturn
-              ? (this.linkedMarkdownDisplayPath || this.file)
-              : (this.currentPath || this.file);
-            if (fullPath) this.loadRawTextAbsolute(fullPath, cx2, displayPath);
+            if (this.isMermaidMarkdown && this.htmlError) {
+              this.reloadOpenFile(cx2, { preserveOnError: true });
+            } else {
+              const fullPath = this.linkedMarkdownReturn && this.rawFilePath
+                ? this.rawFilePath
+                : resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, this.currentPath, this.file);
+              const displayPath = this.linkedMarkdownReturn
+                ? (this.linkedMarkdownDisplayPath || this.file)
+                : (this.currentPath || this.file);
+              if (fullPath) this.loadRawTextAbsolute(fullPath, cx2, displayPath);
+            }
           }
         }
       } catch {
@@ -1906,6 +1958,8 @@ export default class Files extends View {
         const snapshot = {
           folders: this.folders,
           file: this.file,
+          isMermaid: this.isMermaid,
+          isMermaidMarkdown: this.isMermaidMarkdown,
           viewMode: this.viewMode,
           sessionId: this.sessionId,
           sessionHibernated: this.sessionHibernated,
@@ -1982,7 +2036,7 @@ export default class Files extends View {
       this.dragging = false; this.mouseQueue.clear(); this.pendingWheelX = 0; this.pendingWheelY = 0;
       this.resetImageState();
       this.imageStageWidth = 0; this.imageStageHeight = 0;
-      this.file = null; this.isMarkdown = false; this.isHtml = false; this.isImage = false;
+      this.file = null; this.isMarkdown = false; this.isHtml = false; this.isMermaid = false; this.isMermaidMarkdown = false; this.isImage = false;
 
       if (saved?.file) {
         this.file = saved.file;
@@ -1992,8 +2046,10 @@ export default class Files extends View {
         this.linkedMarkdownReturn = saved.linkedMarkdownReturn || null;
         this.linkedMarkdownDisplayPath = saved.linkedMarkdownDisplayPath || "";
         this.isHtml = !this.linkedMarkdownReturn && isHtmlOrSvg(saved.file);
+        this.isMermaid = !this.linkedMarkdownReturn && Boolean(saved.isMermaid || isMermaidPath(saved.file));
         this.isMarkdown = Boolean(this.linkedMarkdownReturn) || isMarkdownPath(saved.file);
-        this.isImage = !this.linkedMarkdownReturn && !this.isHtml && !this.isMarkdown && isRasterImagePath(saved.file);
+        this.isMermaidMarkdown = !this.linkedMarkdownReturn && this.isMarkdown && Boolean(saved.isMermaidMarkdown);
+        this.isImage = !this.linkedMarkdownReturn && !this.usesHtmlPreview() && !this.isMarkdown && isRasterImagePath(saved.file);
         if (this.isImage) {
           this.imageMeta = saved.imageMeta || null;
           this.imageFit = saved.imageFit !== false;
@@ -2032,9 +2088,9 @@ export default class Files extends View {
             const mdDisplay = this.linkedMarkdownDisplayPath || saved.file;
             const mdFull = resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, mdDisplay, null);
             if (mdFull && cx) this.loadRawTextAbsolute(mdFull, cx, mdDisplay);
-          } else if (this.isHtml && this.viewMode === "preview" && cx) {
+          } else if (this.usesHtmlPreview() && this.viewMode === "preview" && cx) {
             this.resumeHtmlSession(cx);
-          } else if (this.isHtml && this.viewMode === "raw" && cx) {
+          } else if (this.usesHtmlPreview() && this.viewMode === "raw" && cx) {
             const rawTarget = saved.currentPath || saved.file;
             const rawFull = resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, rawTarget, saved.file);
             if (rawFull) this.loadRawTextAbsolute(rawFull, cx, rawTarget);
@@ -2069,13 +2125,15 @@ export default class Files extends View {
         if (!this.current(context)) return;
         this.marks = marks; this.error = null; this.watch(cwd, cx2);
         if (this.file) {
-          if (this.isHtml) {
+          if (this.usesHtmlPreview()) {
             if (this.viewMode === "raw") {
               this.reloadOpenFile(cx2);
             } else if (!this.on && fromWatch && this.shouldPreviewBeActive()) {
               this.reloadHtmlSession(cx2, true);
             } else if (this.on && !fromWatch && this.shouldPreviewBeActive()) {
               this.pollRemoteHtmlStat(cx2);
+            } else if (this.isMermaidMarkdown && this.htmlError) {
+              this.reloadOpenFile(cx2, { preserveOnError: true });
             }
           } else if (this.isImage) {
             this.loadImageMedia(cx2, { silent: true });
@@ -2109,14 +2167,16 @@ export default class Files extends View {
     cx.notify();
   }
 
-  applyFileText(path, text) {
+  applyFileText(path, text, cx = null, { allowMermaidPromote = true, preserveOnError = false } = {}) {
     if (text === null) {
+      if (preserveOnError && this.rawText !== null) return false;
       this.code?.release(); this.code = null; this.rawText = null;
       this.fileError = "This file is no longer available";
       return true;
     }
     const bounded = boundFileText(text);
     if (bounded.binary) {
+      if (preserveOnError && this.rawText !== null) return false;
       this.code?.release(); this.code = null; this.rawText = null;
       this.fileError = "Binary file · no text preview";
       return true;
@@ -2136,6 +2196,23 @@ export default class Files extends View {
       font_size: 12,
       syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 }
     });
+    if (
+      allowMermaidPromote &&
+      this.isMarkdown &&
+      !this.isMermaidMarkdown &&
+      !this.isHtml &&
+      !this.isMermaid &&
+      !this.isImage &&
+      !this.linkedMarkdownReturn &&
+      hasMermaidFence(bounded.text)
+    ) {
+      this.isMermaidMarkdown = true;
+      this.currentPath = this.file || path;
+      this.currentPathFromDaemon = false;
+      if (this.viewMode === "preview" && cx) {
+        this.openHtmlSession(cx);
+      }
+    }
     return true;
   }
 
@@ -2153,7 +2230,7 @@ export default class Files extends View {
       try {
         const text = await readTextFile(fullPath, { on });
         if (this.rawFilePath !== fullPath || !this.current(context)) return;
-        this.applyFileText(displayPath, text);
+        this.applyFileText(displayPath, text, cx2);
       } catch {
         if (this.rawFilePath === fullPath && this.current(context)) {
           this.code?.release(); this.code = null; this.rawText = null;
@@ -2181,10 +2258,12 @@ export default class Files extends View {
     this.file = path; this.fileError = null;
     this.isMarkdown = isMarkdownPath(path);
     this.isHtml = isHtmlOrSvg(path);
-    this.isImage = !this.isMarkdown && !this.isHtml && isRasterImagePath(path);
+    this.isMermaid = isMermaidPath(path);
+    this.isMermaidMarkdown = false;
+    this.isImage = !this.isMarkdown && !this.usesHtmlPreview() && isRasterImagePath(path);
     if (!preserveMode) this.viewMode = "preview";
     if (!path || !cx) return;
-    if (this.isHtml) {
+    if (this.usesHtmlPreview()) {
       this.currentPath = path;
       this.currentPathFromDaemon = false;
       if (this.viewMode === "preview") {
@@ -2203,23 +2282,41 @@ export default class Files extends View {
     this.loadRawText(path, cx);
   }
 
-  reloadOpenFile(cx) {
+  reloadOpenFile(cx, { preserveOnError = false, allowMermaidPromote = true, fullPath: overrideFullPath = null, displayPath: overrideDisplayPath = null } = {}) {
     const path = this.file, context = this.context, root = this.root, on = this.on;
     if (!path || !cx) return;
     const isLinkedMd = Boolean(this.linkedMarkdownReturn && this.rawFilePath);
-    const fullPath = isLinkedMd
+    const fullPath = overrideFullPath || (isLinkedMd
       ? this.rawFilePath
-      : this.isHtml
+      : this.usesHtmlPreview()
         ? resolveFullFilePath(root, this.jailRoot || this.repoRoot, this.currentPath, path)
-        : `${root}/${path}`;
-    const displayPath = isLinkedMd ? (this.linkedMarkdownDisplayPath || path) : (this.currentPath || path);
+        : `${root}/${path}`);
+    const displayPath = overrideDisplayPath || (isLinkedMd ? (this.linkedMarkdownDisplayPath || path) : (this.currentPath || path));
+    const expectedCurrentPath = this.currentPath;
     cx.spawn(async cx2 => {
       try {
         const text = await readTextFile(fullPath, { on });
-        if (this.file !== path || !this.current(context)) return;
-        if (this.applyFileText(displayPath, text)) cx2.notify();
+        if (this.file !== path || this.currentPath !== expectedCurrentPath || !this.current(context)) return;
+        const wasMermaidMarkdown = this.isMermaidMarkdown;
+        const applied = this.applyFileText(displayPath, text, cx2, { allowMermaidPromote, preserveOnError });
+        if (applied && this.rawText !== null && !this.fileError) {
+          this.rawFilePath = fullPath;
+        }
+        const shouldNotify = applied && (
+          !this.isMermaidMarkdown ||
+          !wasMermaidMarkdown ||
+          this.viewMode !== "preview" ||
+          Boolean(this.htmlError)
+        );
+        if (shouldNotify) cx2.notify();
       } catch {
-        if (this.file === path && this.current(context) && !this.fileError) {
+        if (
+          this.file === path &&
+          this.currentPath === expectedCurrentPath &&
+          this.current(context) &&
+          !this.fileError &&
+          !(preserveOnError && this.rawText !== null)
+        ) {
           this.code?.release(); this.code = null; this.rawText = null;
           this.fileError = "Cannot preview this file (binary, too large, or unreadable)";
           cx2.notify();
@@ -2508,15 +2605,26 @@ export default class Files extends View {
     if (!err) return null;
     const isWindow = this.role === "window";
     const isNoBrowser = err.kind === "no_browser";
+    const isMermaidUnavailable = err.kind === "mermaid_unavailable";
     const isRemoteWin = err.kind === "remote_windows";
+    const canSimpleHtml = isNoBrowser && !this.isMermaid && !this.isMermaidMarkdown;
+    const canSimpleMarkdown = this.isMermaidMarkdown && isMarkdownPath(this.currentPath || this.file) && this.rawText !== null;
     const heading = isNoBrowser
       ? "Local Edge/Chrome not found"
-      : isRemoteWin
-        ? "Remote Windows preview unsupported in v1"
-        : "HTML/SVG preview unavailable";
+      : isMermaidUnavailable
+        ? "Mermaid bundle unavailable offline"
+        : isRemoteWin
+          ? "Remote Windows preview unsupported in v1"
+          : (this.isMermaid || this.isMermaidMarkdown)
+            ? "Mermaid preview unavailable"
+            : "HTML/SVG preview unavailable";
     const body = isNoBrowser
       ? "Install Microsoft Edge or Google Chrome (or set HERDR_HTML_BROWSER) for full interactive CSS/JS/SVG preview."
-      : err.message;
+      : isMermaidUnavailable
+        ? (/HERDR_MERMAID_JS/.test(err.message)
+          ? err.message
+          : `${err.message} Set HERDR_MERMAID_JS to a local mermaid.min.js file for offline rendering.`)
+        : err.message;
 
     return v_flex()
       .id("html-error-banner")
@@ -2559,7 +2667,7 @@ export default class Files extends View {
                   .on_click((_e, cx) => this.switchToRawMode(cx))
                   .child("View Raw Source")
               )
-              .when(isNoBrowser, el =>
+              .when(canSimpleHtml, el =>
                 el.child(
                   h_flex()
                     .id("html-fallback-simple")
@@ -2577,6 +2685,26 @@ export default class Files extends View {
                     .when(isWindow, el2 => el2.on_mouse_down("left", stopDragProp))
                     .on_click((_e, cx) => this.activateSimpleHtmlFallback(cx))
                     .child("Simple HTML Preview")
+                )
+              )
+              .when(canSimpleMarkdown, el =>
+                el.child(
+                  h_flex()
+                    .id("html-fallback-simple-md")
+                    .px(10)
+                    .h(26)
+                    .rounded(5)
+                    .items_center()
+                    .justify_center()
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_color(t.foreground)
+                    .text_size(12)
+                    .cursor_pointer()
+                    .when(isWindow, el2 => el2.on_mouse_down("left", stopDragProp))
+                    .on_click((_e, cx) => this.activateSimpleMarkdownFallback(cx))
+                    .child("Simple Markdown Preview")
                 )
               )
               .when(!isNoBrowser, el =>
@@ -2763,7 +2891,44 @@ export default class Files extends View {
         const action = resolveShortcutAction(e, this.role === "window");
         if (action) {
           cx.stop_propagation();
-          if (action.type === "close_overlay") this.closeWindowOverlay();
+          if (action.type === "close_overlay") {
+            if (
+              (this.isMermaid || this.isMermaidMarkdown) &&
+              this.sessionId &&
+              !this.sessionPaused &&
+              !this.sessionHibernated &&
+              this.viewMode === "preview" &&
+              this.daemonClient
+            ) {
+              const sessionId = this.sessionId;
+              const client = this.daemonClient;
+              const expectedGen = this.sessionGen;
+              cx.spawn(async () => {
+                let consumed = false;
+                try {
+                  const res = await client.key(sessionId, {
+                    type: "down",
+                    key: "Escape",
+                    code: "Escape",
+                    modifiers: 0
+                  });
+                  consumed = Boolean(res?.consumed);
+                } catch {
+                  consumed = false;
+                }
+                if (
+                  !consumed &&
+                  !this.closing &&
+                  this.sessionGen === expectedGen &&
+                  this.sessionId === sessionId
+                ) {
+                  this.closeWindowOverlay();
+                }
+              });
+            } else {
+              this.closeWindowOverlay();
+            }
+          }
           else if (action.type === "copy") this.copyHtmlSelection(cx);
           else if (action.type === "reload") this.reloadHtmlSession(cx, true);
           else if (action.type === "zoom_in") this.stepHtmlZoom(1, cx);
@@ -3109,13 +3274,13 @@ export default class Files extends View {
   }
 
   renderBody(t) {
-    if (this.isHtml && this.viewMode === "preview") {
+    if (this.usesHtmlPreview() && this.viewMode === "preview") {
       return this.renderHtmlStage(t);
     }
     if (this.isImage) {
       return this.renderImageStage(t);
     }
-    if (this.fileError || (this.rawText === null && (this.isMarkdown || this.viewMode === "raw" || !this.isHtml))) {
+    if (this.fileError || (this.rawText === null && (this.isMarkdown || this.viewMode === "raw" || !this.usesHtmlPreview()))) {
       return div().p(12).text_color(t.dim).child(this.fileError || "Loading file…");
     }
     if (this.isMarkdown && this.viewMode === "preview") {
@@ -3140,10 +3305,10 @@ export default class Files extends View {
     const breadcrumb = resolveDisplayBreadcrumb(effectiveRoot, displayRel, this.file);
 
     const headerControls = [];
-    if (this.isHtml || this.isMarkdown) {
+    if (this.usesHtmlPreview() || this.isMarkdown) {
       headerControls.push(this.renderModeToggle(t, isWindow));
     }
-    if (this.isHtml && this.viewMode === "preview") {
+    if (this.usesHtmlPreview() && this.viewMode === "preview") {
       headerControls.push(
         ...this.renderHtmlActionControls(t, {
           narrow,
@@ -3259,16 +3424,16 @@ export default class Files extends View {
     const t = theme();
     const showModeToggle = Boolean(
       this.file && (
-        this.isHtml ||
+        this.usesHtmlPreview() ||
         (this.isMarkdown && !this.fileError && this.rawText !== null)
       )
     );
-    const showHtmlSubBar = Boolean(this.file && this.isHtml && this.viewMode === "preview");
+    const showHtmlSubBar = Boolean(this.file && this.usesHtmlPreview() && this.viewMode === "preview");
     const showImageSubBar = Boolean(this.file && this.isImage);
     const headerPath = this.linkedMarkdownReturn
       ? (this.linkedMarkdownDisplayPath || stripRootPrefix(this.jailRoot || this.repoRoot || this.root, this.rawFilePath) || this.file)
       : this.file
-        ? (this.isHtml && this.currentPath ? this.currentPath : this.file)
+        ? (this.usesHtmlPreview() && this.currentPath ? this.currentPath : this.file)
         : (this.root?.split(/[\\/]/).pop() ?? "");
 
     return v_flex()

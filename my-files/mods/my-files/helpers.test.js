@@ -2,10 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   isMarkdownPath,
+  isMermaidPath,
   isHtmlPath,
   isSvgPath,
   isRasterImagePath,
   classifyPreviewKind,
+  hasMermaidFence,
   HTML_ZOOM_STEPS,
   IMAGE_ZOOM_STEPS,
   stepZoom,
@@ -175,6 +177,8 @@ test("isHtmlPath, isSvgPath, isRasterImagePath, and classifyPreviewKind classify
   assert.equal(classifyPreviewKind("README.md"), "markdown");
   assert.equal(classifyPreviewKind("guide.markdown"), "markdown");
   assert.equal(classifyPreviewKind("post.mdx"), "markdown");
+  assert.equal(classifyPreviewKind("a.mmd"), "mermaid");
+  assert.equal(classifyPreviewKind("b.MERMAID"), "mermaid");
   assert.equal(classifyPreviewKind("factory.html"), "html");
   assert.equal(classifyPreviewKind("index.HTM"), "html");
   assert.equal(classifyPreviewKind("chart.svg"), "svg");
@@ -443,6 +447,49 @@ test("computeFitScale, formatByteSize, formatBreadcrumb, and buildPreviewProps p
       zoomPercent: 125
     }
   );
+
+  assert.deepEqual(
+    buildPreviewProps({
+      mode: "pane",
+      root: "/home/demo/project",
+      path: "README.md",
+      mermaidMarkdown: true
+    }),
+    {
+      previewMode: "pane",
+      root: "/home/demo/project",
+      path: "README.md",
+      on: null,
+      allowExternal: false,
+      colorScheme: "light",
+      zoomPercent: 100,
+      mermaidMarkdown: true
+    }
+  );
+  assert.equal("mermaidMarkdown" in buildPreviewProps({ path: "README.md", mermaidMarkdown: false }), false);
+});
+
+test("isMermaidPath detects mmd and mermaid case-insensitively", () => {
+  assert.equal(isMermaidPath("diagram.mmd"), true);
+  assert.equal(isMermaidPath("ARCH.MERMAID"), true);
+  assert.equal(isMermaidPath("diagram.mmdx"), false);
+  assert.equal(isMermaidPath(null), false);
+});
+
+test("hasMermaidFence detects top-level CommonMark mermaid fences and rejects nested, indented, and inline forms", () => {
+  assert.equal(hasMermaidFence("```mermaid\ngraph LR; A-->B\n```"), true);
+  assert.equal(hasMermaidFence("~~~Mermaid\nsequenceDiagram\n~~~"), true);
+  assert.equal(hasMermaidFence("```mermaid title=demo\nflowchart TB\n```"), true);
+  assert.equal(hasMermaidFence("   ```mermaid\r\ngraph LR\r\n   ```"), true);
+
+  assert.equal(hasMermaidFence("````markdown\n```mermaid\ngraph LR\n```\n````"), false);
+  assert.equal(hasMermaidFence("    ```mermaid\n    graph LR\n    ```"), false);
+  assert.equal(hasMermaidFence("\t```mermaid\n\t```"), false);
+  assert.equal(hasMermaidFence("```mermaid`foo\ngraph LR\n```"), false);
+  assert.equal(hasMermaidFence("Use `mermaid` here"), false);
+  assert.equal(hasMermaidFence("# Plain Heading\n\nJust text."), false);
+  assert.equal(hasMermaidFence(""), false);
+  assert.equal(hasMermaidFence(null), false);
 });
 
 test("selectFramesToDelete sorts numerically by -f<seq> and keeps newest frames", () => {
