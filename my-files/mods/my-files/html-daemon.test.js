@@ -7,6 +7,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
+import { execFile } from "node:child_process";
+
 import {
   findBrowserBinary,
   buildBrowserArgs,
@@ -15,6 +17,14 @@ import {
   BrowserController,
   PageSession
 } from "./cdp-client.mjs";
+import {
+  buildRemoteReadScript,
+  buildRemoteStatScript,
+  resolveJailRoot,
+  wrapSvgDocument,
+  SessionAssetServer,
+  fetchMediaToDisk
+} from "./asset-store.mjs";
 
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -1098,6 +1108,512 @@ describe("BrowserController real browser integration", () => {
       await controller.closeAll();
       await new Promise((resolve) => server.close(resolve));
       fs.rmSync(fixtureDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function makeTestPng(width, height) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdrLen = Buffer.from([0x00, 0x00, 0x00, 0x0d]);
+  const ihdrType = Buffer.from("IHDR", "ascii");
+  const ihdrData = Buffer.alloc(13);
+  ihdrData.writeUInt32BE(width, 0);
+  ihdrData.writeUInt32BE(height, 4);
+  ihdrData[8] = 8; // bit depth
+  ihdrData[9] = 6; // RGBA
+  const crc = Buffer.alloc(4);
+  const iend = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+  return Buffer.concat([sig, ihdrLen, ihdrType, ihdrData, crc, iend]);
+}
+
+function makeTestJpeg(width, height) {
+  const soi = Buffer.from([0xff, 0xd8]);
+  const sof0 = Buffer.alloc(11);
+  sof0[0] = 0xff;
+  sof0[1] = 0xc0;
+  sof0.writeUInt16BE(9, 2);
+  sof0[4] = 8;
+  sof0.writeUInt16BE(height, 5);
+  sof0.writeUInt16BE(width, 7);
+  sof0[9] = 1;
+  sof0[10] = 0;
+  const eoi = Buffer.from([0xff, 0xd9]);
+  return Buffer.concat([soi, sof0, eoi]);
+}
+
+function sendRawHttpGet(port, rawPath, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: "127.0.0.1", port, path: rawPath, method: "GET", headers },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks)
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+function runLocalSh(script, args, env) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "sh",
+      ["-c", script, "_", ...args],
+      { env, maxBuffer: 24 * 1024 * 1024, encoding: "utf8" },
+      (err, stdout, stderr) => {
+        if (err) {
+          resolve({ code: typeof err.code === "number" ? err.code : 1, stdout, stderr });
+          return;
+        }
+        resolve({ code: 0, stdout, stderr });
+      }
+    );
+  });
+}
+
+describe("SessionAssetServer (local jail & CSP)", () => {
+  it("serves nested HTML and root-relative CSS, toggles CSP, and blocks traversal/symlinks", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-asset-local-"));
+    const rootDir = path.join(baseDir, "repo");
+    const outsideSecret = path.join(baseDir, "secret.txt");
+    fs.mkdirSync(path.join(rootDir, "docs", "learning"), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "docs", "learning", "factory.html"), "<h1>Factory</h1>");
+    fs.writeFileSync(path.join(rootDir, "style.css"), "body { color: #111; }");
+    fs.writeFileSync(outsideSecret, "TOP-SECRET");
+    fs.symlinkSync(outsideSecret, path.join(rootDir, "escape.txt"));
+
+    const server = new SessionAssetServer({ root: rootDir, allowExternal: false });
+    try {
+      const { port, origin } = await server.start();
+      assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+
+      const htmlRes = await sendRawHttpGet(port, "/docs/learning/factory.html");
+      assert.equal(htmlRes.status, 200);
+      assert.match(String(htmlRes.headers["content-type"]), /^text\/html/);
+      assert.ok(htmlRes.headers["content-security-policy"]);
+      assert.ok(String(htmlRes.headers["content-security-policy"]).includes(origin));
+      assert.equal(htmlRes.body.toString("utf8"), "<h1>Factory</h1>");
+
+      const cssRes = await sendRawHttpGet(port, "/style.css");
+      assert.equal(cssRes.status, 200);
+      assert.match(String(cssRes.headers["content-type"]), /^text\/css/);
+      assert.equal(cssRes.body.toString("utf8"), "body { color: #111; }");
+
+      server.setAllowExternal(true);
+      const htmlOnline = await sendRawHttpGet(port, "/docs/learning/factory.html");
+      assert.equal(htmlOnline.status, 200);
+      assert.equal(htmlOnline.headers["content-security-policy"], undefined);
+
+      // Single-encoded traversal, double-encoded traversal, symlink escape
+      for (const badPath of [
+        "/%2e%2e%2fsecret.txt",
+        "/%252e%252e%252fsecret.txt",
+        "/../secret.txt",
+        "/escape.txt"
+      ]) {
+        const res = await sendRawHttpGet(port, badPath);
+        assert.equal(res.status, 403, `Expected 403 for ${badPath}, got ${res.status}`);
+        assert.equal(res.body.toString("utf8").includes("TOP-SECRET"), false);
+      }
+
+      // Filenames containing literal '%' (encoded as %25 in URLs) must not be double-decoded
+      fs.writeFileSync(path.join(rootDir, "100%.html"), "<p>percent</p>");
+      const pctRes = await sendRawHttpGet(port, "/100%25.html");
+      assert.equal(pctRes.status, 200);
+      assert.equal(pctRes.body.toString("utf8"), "<p>percent</p>");
+
+      // Root path must never attempt to read directory as a file
+      const rootRes = await sendRawHttpGet(port, "/");
+      assert.equal(rootRes.status, 404);
+
+      const missingRes = await sendRawHttpGet(port, "/favicon.ico");
+      assert.equal(missingRes.status, 404);
+    } finally {
+      await server.close();
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("serves standalone SVG as image/svg+xml with ?raw=1 and wrapped text/html otherwise", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-asset-svg-"));
+    const svgContent =
+      '<?xml version="1.0" encoding="utf-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>rect{fill:red}</style><script>window.__ok=1;</script><rect width="10" height="10"/></svg>';
+    fs.writeFileSync(path.join(rootDir, "diagram.svg"), svgContent);
+
+    const server = new SessionAssetServer({ root: rootDir, allowExternal: false });
+    try {
+      const { port, origin } = await server.start();
+
+      const rawRes = await sendRawHttpGet(port, "/diagram.svg?raw=1");
+      assert.equal(rawRes.status, 200);
+      assert.match(String(rawRes.headers["content-type"]), /^image\/svg\+xml/);
+      assert.ok(String(rawRes.headers["content-security-policy"] || "").includes(origin));
+      assert.equal(rawRes.body.toString("utf8"), svgContent);
+
+      const pageRes = await sendRawHttpGet(port, "/diagram.svg");
+      assert.equal(pageRes.status, 200);
+      assert.match(String(pageRes.headers["content-type"]), /^text\/html/);
+      assert.ok(String(pageRes.headers["content-security-policy"] || "").includes(origin));
+      const body = pageRes.body.toString("utf8");
+      assert.ok(body.includes("viewBox=\"0 0 10 10\""));
+      assert.ok(body.includes("<style>rect{fill:red}</style>"));
+      assert.ok(body.includes("<script>window.__ok=1;</script>"));
+
+      // Image subresource fetch gets raw SVG
+      const imgRes = await sendRawHttpGet(port, "/diagram.svg", { "Sec-Fetch-Dest": "image" });
+      assert.equal(imgRes.status, 200);
+      assert.match(String(imgRes.headers["content-type"]), /^image\/svg\+xml/);
+
+      const escaped = wrapSvgDocument("<svg></svg>", "<img src=x onerror=1>");
+      assert.ok(escaped.includes("&lt;img src=x onerror=1&gt;"));
+      assert.equal(escaped.includes("<title><img"), false);
+    } finally {
+      await server.close();
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveJailRoot", () => {
+  it("returns git repo root when inside a repo, else falls back to root", async () => {
+    const inside = await resolveJailRoot({
+      root: "/home/demo/project/docs/learning",
+      on: null,
+      execImpl: async (cmd, args) => {
+        assert.equal(cmd, "git");
+        assert.deepEqual(args, ["-C", "/home/demo/project/docs/learning", "rev-parse", "--show-toplevel"]);
+        return { code: 0, stdout: "/home/demo/project\n", stderr: "" };
+      }
+    });
+    assert.equal(inside, "/home/demo/project");
+
+    const outside = await resolveJailRoot({
+      root: "/home/demo/scratch",
+      on: null,
+      execImpl: async () => ({ code: 128, stdout: "", stderr: "not a git repository" })
+    });
+    assert.equal(outside, "/home/demo/scratch");
+
+    const remote = await resolveJailRoot({
+      root: "/home/demo/project/sub",
+      on: "remote-box",
+      execImpl: async (cmd, args) => {
+        assert.equal(cmd, "hc");
+        assert.deepEqual(args, [
+          "exec",
+          "--on",
+          "remote-box",
+          "--",
+          "git",
+          "-C",
+          "/home/demo/project/sub",
+          "rev-parse",
+          "--show-toplevel"
+        ]);
+        return { code: 0, stdout: "/home/demo/project\n", stderr: "" };
+      }
+    });
+    assert.equal(remote, "/home/demo/project");
+  });
+});
+
+describe("SessionAssetServer (remote POSIX hc proxy)", () => {
+  it("enforces max 4 concurrent fetches, argv safety, base64 decode, 2.5 MiB ok / 17 MiB 413, LRU eviction, clearCache, and statEntry", async () => {
+    const bigHtml = Buffer.from(`<!doctype html><html><body>${"x".repeat(Math.floor(2.5 * 1024 * 1024))}</body></html>`, "utf8");
+    const unicodeRel = "docs/báo cáo '2026'/big.html";
+    const files = new Map();
+    files.set(unicodeRel, { body: bigHtml, mtime: 1700000001 });
+    for (let i = 0; i < 8; i++) {
+      files.set(`assets/item-${i}.txt`, { body: Buffer.from(`item-${i}`), mtime: 1700000010 + i });
+    }
+    const twelveMb = Buffer.alloc(12 * 1024 * 1024, 0x41);
+    files.set("lru/a.bin", { body: twelveMb, mtime: 1700000100 });
+    files.set("lru/b.bin", { body: Buffer.alloc(12 * 1024 * 1024, 0x42), mtime: 1700000101 });
+    files.set("lru/c.bin", { body: Buffer.alloc(12 * 1024 * 1024, 0x43), mtime: 1700000102 });
+    files.set("huge.html", { tooLarge: true, size: 17 * 1024 * 1024 });
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fetchCounts = new Map();
+    const seenArgvs = [];
+    const readScript = buildRemoteReadScript();
+    const statScript = buildRemoteStatScript();
+
+    const hcExecImpl = async (cmd, args) => {
+      assert.equal(cmd, "hc");
+      assert.equal(args[0], "exec");
+      assert.equal(args[1], "--on");
+      assert.equal(args[2], "remote-box");
+      assert.equal(args[3], "--");
+      assert.equal(args[4], "sh");
+      assert.equal(args[5], "-c");
+      assert.equal(args[7], "_");
+      assert.equal(args[8], "/home/demo/project");
+      const script = args[6];
+      const rel = args[9];
+      seenArgvs.push(args);
+
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await new Promise((r) => setTimeout(r, 15));
+      try {
+        const entry = files.get(rel);
+        if (!entry) return { code: 44, stdout: "", stderr: "ERR:NOT_FOUND" };
+        if (script === statScript) {
+          const sz = entry.tooLarge ? entry.size : entry.body.length;
+          return { code: 0, stdout: `SIZE:${sz}\nMTIME:${entry.mtime || 0}\n`, stderr: "" };
+        }
+        assert.equal(script, readScript);
+        fetchCounts.set(rel, (fetchCounts.get(rel) || 0) + 1);
+        if (entry.tooLarge) {
+          return { code: 41, stdout: "", stderr: `ERR:TOO_LARGE:${entry.size}` };
+        }
+        const b64 = entry.body.toString("base64");
+        return {
+          code: 0,
+          stdout: `SIZE:${entry.body.length}\nMTIME:${entry.mtime}\n${b64}`,
+          stderr: ""
+        };
+      } finally {
+        inFlight--;
+      }
+    };
+
+    const server = new SessionAssetServer({
+      root: "/home/demo/project",
+      on: "remote-box",
+      hcExecImpl
+    });
+
+    try {
+      const { port } = await server.start();
+
+      // Concurrency cap (max 4 in flight)
+      await Promise.all(
+        Array.from({ length: 8 }, (_, i) => server.readAsset(`assets/item-${i}.txt`))
+      );
+      assert.ok(maxInFlight <= 4, `Expected maxInFlight <= 4, got ${maxInFlight}`);
+      assert.ok(maxInFlight >= 2, `Expected parallel execution, got maxInFlight=${maxInFlight}`);
+
+      // Spaces, single quotes, UTF-8, and 2.5 MiB HTML file
+      const bigAsset = await server.readAsset(unicodeRel);
+      assert.equal(bigAsset.size, bigHtml.length);
+      assert.equal(bigAsset.body.equals(bigHtml), true);
+      assert.equal(seenArgvs.some((a) => a[9] === unicodeRel), true);
+
+      // 17 MiB file rejected with HTTP 413
+      const hugeRes = await sendRawHttpGet(port, "/huge.html");
+      assert.equal(hugeRes.status, 413);
+
+      // statEntry returns metadata without reading file body
+      const prevUnicodeCount = fetchCounts.get(unicodeRel);
+      const statRes = await server.statEntry(unicodeRel);
+      assert.equal(statRes.size, bigHtml.length);
+      assert.ok(statRes.mtimeKey.includes("1700000001"));
+      assert.equal(fetchCounts.get(unicodeRel), prevUnicodeCount);
+
+      // LRU eviction past 32 MiB: load a (12), b (12), touch a, load c (12) -> evicts b
+      server.clearCache();
+      fetchCounts.clear();
+      await server.readAsset("lru/a.bin");
+      await server.readAsset("lru/b.bin");
+      await server.readAsset("lru/a.bin"); // hits cache, refreshes a
+      assert.equal(fetchCounts.get("lru/a.bin"), 1);
+      await server.readAsset("lru/c.bin"); // pushes total > 32 MiB, evicts b
+      await server.readAsset("lru/a.bin"); // still cached
+      assert.equal(fetchCounts.get("lru/a.bin"), 1);
+      await server.readAsset("lru/b.bin"); // re-fetched
+      assert.equal(fetchCounts.get("lru/b.bin"), 2);
+
+      // clearCache() forces re-fetch
+      server.clearCache();
+      await server.readAsset("lru/b.bin");
+      assert.equal(fetchCounts.get("lru/b.bin"), 3);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("returns clear unsupported notice for remote Windows host errors", async () => {
+    const server = new SessionAssetServer({
+      root: "C:\\Users\\demo\\project",
+      on: "remote-win",
+      hcExecImpl: async () => {
+        throw new Error("cannot start sh: program not found");
+      }
+    });
+
+    await assert.rejects(
+      () => server.readAsset("index.html"),
+      /remote windows.*deferred.*v1/i
+    );
+  });
+
+  it("executes POSIX read and stat scripts directly via sh (with python3 and pure-POSIX fallback)", async (t) => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-posix-sh-"));
+    const rootDir = path.join(baseDir, "repo");
+    const subDir = path.join(rootDir, "docs", "báo cáo '2026'");
+    fs.mkdirSync(subDir, { recursive: true });
+    const targetRel = "docs/báo cáo '2026'/note.html";
+    const payload = Buffer.from("<p>Xin chào</p>", "utf8");
+    fs.writeFileSync(path.join(rootDir, targetRel), payload);
+    const outside = path.join(baseDir, "outside.txt");
+    fs.writeFileSync(outside, "NOPE");
+    fs.symlinkSync(outside, path.join(rootDir, "bad-link.html"));
+
+    const readScript = buildRemoteReadScript();
+    const statScript = buildRemoteStatScript();
+    const envModes = [
+      { label: "default", env: process.env },
+      { label: "no-python3", env: { ...process.env, PATH: "" } }
+    ];
+
+    try {
+      for (const mode of envModes) {
+        if (mode.label === "no-python3") {
+          // Expose standard POSIX utils without python3 by symlinking into a temp bin dir.
+          const posixBin = path.join(baseDir, "posix-bin");
+          fs.mkdirSync(posixBin, { recursive: true });
+          for (const tool of ["sh", "ls", "wc", "tr", "stat", "base64", "readlink", "dirname", "basename", "sed", "cat"]) {
+            for (const dir of (process.env.PATH || "/usr/bin:/bin").split(":")) {
+              const cand = path.join(dir, tool);
+              if (fs.existsSync(cand) && !fs.existsSync(path.join(posixBin, tool))) {
+                fs.symlinkSync(cand, path.join(posixBin, tool));
+                break;
+              }
+            }
+          }
+          mode.env = { ...process.env, PATH: posixBin };
+        }
+
+        const rOk = await runLocalSh(readScript, [rootDir, targetRel], mode.env);
+        assert.equal(rOk.code, 0, `${mode.label} read failed: ${rOk.stderr}`);
+        const lines = rOk.stdout.split("\n");
+        assert.equal(lines[0], `SIZE:${payload.length}`);
+        assert.match(lines[1], /^MTIME:\d+$/);
+        const decoded = Buffer.from(lines.slice(2).join("").trim(), "base64");
+        assert.equal(decoded.equals(payload), true);
+
+        const sOk = await runLocalSh(statScript, [rootDir, targetRel], mode.env);
+        assert.equal(sOk.code, 0, `${mode.label} stat failed: ${sOk.stderr}`);
+        assert.match(sOk.stdout, new RegExp(`^SIZE:${payload.length}\\nMTIME:\\d+\\n?$`));
+
+        const rEsc = await runLocalSh(readScript, [rootDir, "bad-link.html"], mode.env);
+        assert.notEqual(rEsc.code, 0, `${mode.label} symlink escape must fail`);
+        assert.match(rEsc.stderr, /ERR:FORBIDDEN/);
+
+        const rDotDot = await runLocalSh(readScript, [rootDir, "../outside.txt"], mode.env);
+        assert.notEqual(rDotDot.code, 0, `${mode.label} dotdot escape must fail`);
+        assert.match(rDotDot.stderr, /ERR:FORBIDDEN/);
+      }
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("fetchMediaToDisk", () => {
+  it("writes PNG/JPG atomically, parses dimensions, skips rewrite on same mtimeKey, and prunes beyond 16 files", async () => {
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-media-cache-"));
+    const pngBuf = makeTestPng(640, 360);
+    const jpgBuf = makeTestJpeg(800, 600);
+    let readCount = 0;
+
+    const makeHc = (buf, mtime) => async (_cmd, args) => {
+      const script = args[6];
+      if (script === buildRemoteStatScript()) {
+        return { code: 0, stdout: `SIZE:${buf.length}\nMTIME:${mtime}\n`, stderr: "" };
+      }
+      readCount++;
+      return {
+        code: 0,
+        stdout: `SIZE:${buf.length}\nMTIME:${mtime}\n${buf.toString("base64")}`,
+        stderr: ""
+      };
+    };
+
+    try {
+      const res1 = await fetchMediaToDisk({
+        root: "/home/demo/project",
+        path: "img/chart.png",
+        on: "remote-box",
+        cacheDir,
+        cachePrefix: "data/my-files-preview",
+        hcExecImpl: makeHc(pngBuf, 1700000200)
+      });
+      assert.equal(res1.width, 640);
+      assert.equal(res1.height, 360);
+      assert.equal(res1.bytes, pngBuf.length);
+      assert.equal(res1.mime, "image/png");
+      assert.ok(res1.relPath.startsWith("data/my-files-preview/media-"));
+      assert.equal(readCount, 1);
+
+      const fileName1 = path.posix.basename(res1.relPath);
+      const written1 = fs.readFileSync(path.join(cacheDir, fileName1));
+      assert.equal(written1.equals(pngBuf), true);
+      assert.equal(fs.readdirSync(cacheDir).some((n) => n.endsWith(".tmp")), false);
+
+      // Same mtimeKey skips remote body read and rewrite
+      const res1Cached = await fetchMediaToDisk({
+        root: "/home/demo/project",
+        path: "img/chart.png",
+        on: "remote-box",
+        cacheDir,
+        cachePrefix: "data/my-files-preview",
+        hcExecImpl: makeHc(pngBuf, 1700000200)
+      });
+      assert.equal(res1Cached.relPath, res1.relPath);
+      assert.equal(res1Cached.width, 640);
+      assert.equal(res1Cached.height, 360);
+      assert.equal(readCount, 1);
+
+      // JPEG dimensions
+      const resJpg = await fetchMediaToDisk({
+        root: "/home/demo/project",
+        path: "img/photo.jpg",
+        on: "remote-box",
+        cacheDir,
+        cachePrefix: "data/my-files-preview",
+        hcExecImpl: makeHc(jpgBuf, 1700000201)
+      });
+      assert.equal(resJpg.width, 800);
+      assert.equal(resJpg.height, 600);
+      assert.equal(resJpg.mime, "image/jpeg");
+
+      // Seed 16 older media files so total exceeds 16 after next fetch
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (let i = 0; i < 16; i++) {
+        const name = `media-seed-${String(i).padStart(2, "0")}-1.png`;
+        const p = path.join(cacheDir, name);
+        fs.writeFileSync(p, pngBuf);
+        const t = nowSec - 1000 + i;
+        fs.utimesSync(p, t, t);
+      }
+
+      await fetchMediaToDisk({
+        root: "/home/demo/project",
+        path: "img/newest.png",
+        on: "remote-box",
+        cacheDir,
+        cachePrefix: "data/my-files-preview",
+        hcExecImpl: makeHc(pngBuf, 1700000202)
+      });
+
+      const remaining = fs.readdirSync(cacheDir).filter((n) => n.startsWith("media-") && !n.endsWith(".tmp"));
+      assert.equal(remaining.length, 16);
+      assert.equal(remaining.includes("media-seed-00-1.png"), false);
+      assert.equal(remaining.includes("media-seed-01-1.png"), false);
+      assert.equal(remaining.includes("media-seed-02-1.png"), false);
+    } finally {
+      fs.rmSync(cacheDir, { recursive: true, force: true });
     }
   });
 });
