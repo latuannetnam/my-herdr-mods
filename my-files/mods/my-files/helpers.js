@@ -1,9 +1,506 @@
 const MAX_TEXT_CHARS = 400000;
 const MD_EXT_RE = /\.(md|markdown|mdx)$/i;
+const HTML_EXT_RE = /\.html?$/i;
+const SVG_EXT_RE = /\.svg$/i;
+const RASTER_IMAGE_EXT_RE = /\.(png|jpe?g)$/i;
 const EXTERNAL_URL_RE = /^(https?:\/\/|mailto:)/i;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const WIN_DRIVE_RE = /^\/?[a-zA-Z]:/;
+const FRAME_SEQ_RE = /-f(\d+)(?:\.[^.]+)?$/i;
+const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+export const HTML_ZOOM_STEPS = [50, 75, 90, 100, 110, 125, 150, 175, 200];
+export const IMAGE_ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400];
 
 export function isMarkdownPath(path) {
   return typeof path === "string" && MD_EXT_RE.test(path);
+}
+
+export function isHtmlPath(path) {
+  return typeof path === "string" && HTML_EXT_RE.test(path);
+}
+
+export function isSvgPath(path) {
+  return typeof path === "string" && SVG_EXT_RE.test(path);
+}
+
+export function isRasterImagePath(path) {
+  return typeof path === "string" && RASTER_IMAGE_EXT_RE.test(path);
+}
+
+export function classifyPreviewKind(path) {
+  if (isMarkdownPath(path)) return "markdown";
+  if (isHtmlPath(path)) return "html";
+  if (isSvgPath(path)) return "svg";
+  if (isRasterImagePath(path)) return "image";
+  return "text";
+}
+
+export function clampZoom(value, steps) {
+  const valid = Array.isArray(steps) && steps.length > 0 ? steps : [100];
+  const min = Math.min(...valid);
+  const max = Math.max(...valid);
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    return valid.includes(100) ? 100 : min;
+  }
+  return Math.min(max, Math.max(min, num));
+}
+
+export function stepZoom(current, dir, steps) {
+  const valid = Array.isArray(steps) && steps.length > 0
+    ? [...steps].sort((a, b) => a - b)
+    : [100];
+  const cur = Number.isFinite(current) ? current : (valid.includes(100) ? 100 : valid[0]);
+  if (dir > 0) {
+    for (const s of valid) {
+      if (s > cur) return s;
+    }
+    return valid[valid.length - 1];
+  }
+  if (dir < 0) {
+    for (let i = valid.length - 1; i >= 0; i--) {
+      if (valid[i] < cur) return valid[i];
+    }
+    return valid[0];
+  }
+  return clampZoom(cur, valid);
+}
+
+export function isNarrowToolbar(widthPx) {
+  return typeof widthPx === "number" && Number.isFinite(widthPx) ? widthPx < 520 : true;
+}
+
+export function mapPointerToCss({ localX, localY, herdrZoom, stageWidth, stageHeight } = {}) {
+  const zoom = Number.isFinite(herdrZoom) && herdrZoom > 0 ? herdrZoom : 1;
+  const maxW = Number.isFinite(stageWidth) && stageWidth > 0 ? stageWidth : 0;
+  const maxH = Number.isFinite(stageHeight) && stageHeight > 0 ? stageHeight : 0;
+  const rawX = Number.isFinite(localX) ? localX / zoom : 0;
+  const rawY = Number.isFinite(localY) ? localY / zoom : 0;
+  const x = Math.min(maxW, Math.max(0, Math.round(rawX)));
+  const y = Math.min(maxH, Math.max(0, Math.round(rawY)));
+  return { x: x === 0 ? 0 : x, y: y === 0 ? 0 : y };
+}
+
+export function clampPanOffset({ panX, panY, contentW, contentH, viewW, viewH } = {}) {
+  const cw = Number.isFinite(contentW) && contentW > 0 ? contentW : 0;
+  const ch = Number.isFinite(contentH) && contentH > 0 ? contentH : 0;
+  const vw = Number.isFinite(viewW) && viewW > 0 ? viewW : 0;
+  const vh = Number.isFinite(viewH) && viewH > 0 ? viewH : 0;
+  const maxX = Math.max(0, (cw - vw) / 2);
+  const maxY = Math.max(0, (ch - vh) / 2);
+  const rawX = Number.isFinite(panX) ? panX : 0;
+  const rawY = Number.isFinite(panY) ? panY : 0;
+  const x = Math.min(maxX, Math.max(-maxX, rawX));
+  const y = Math.min(maxY, Math.max(-maxY, rawY));
+  return { panX: x === 0 ? 0 : x, panY: y === 0 ? 0 : y };
+}
+
+function validateAndNormalizeCandidate(candidate) {
+  if (candidate.includes("\0")) return { ok: false, reason: "null-byte" };
+  if (candidate.startsWith("\\\\")) return { ok: false, reason: "unc-path" };
+  if (WIN_DRIVE_RE.test(candidate)) return { ok: false, reason: "windows-drive" };
+  if (URL_SCHEME_RE.test(candidate)) return { ok: false, reason: "scheme" };
+
+  const stack = [];
+  for (const seg of candidate.replace(/\\/g, "/").split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length === 0) return { ok: false, reason: "path-escape" };
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return { ok: true, relPath: stack.join("/") };
+}
+
+export function normalizeAssetPath(requestPath) {
+  if (typeof requestPath !== "string") return { ok: false, reason: "invalid-type" };
+  if (requestPath.includes("\0")) return { ok: false, reason: "null-byte" };
+
+  const stripped = requestPath.split("#")[0].split("?")[0];
+  if (!stripped.trim()) return { ok: false, reason: "empty" };
+  if (stripped.startsWith("\\\\")) return { ok: false, reason: "unc-path" };
+  if (WIN_DRIVE_RE.test(stripped)) return { ok: false, reason: "windows-drive" };
+  if (URL_SCHEME_RE.test(stripped)) return { ok: false, reason: "scheme" };
+
+  let pass1;
+  try {
+    pass1 = decodeURIComponent(stripped);
+  } catch {
+    return { ok: false, reason: "malformed-encoding" };
+  }
+
+  const res1 = validateAndNormalizeCandidate(pass1);
+  if (!res1.ok) return res1;
+
+  // Catch double-percent-encoded traversal/null bytes while tolerating legitimate literal '%' from '%25'.
+  const pass2 = pass1.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+    try {
+      return decodeURIComponent(seq);
+    } catch {
+      return seq;
+    }
+  });
+  if (pass2 !== pass1) {
+    const res2 = validateAndNormalizeCandidate(pass2);
+    if (!res2.ok) return res2;
+  }
+
+  return res1;
+}
+
+function parseIpv4Octets(host) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return null;
+  const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+function isPrivateOrLoopbackIpv4(octets) {
+  const [a, b, c, d] = octets;
+  if (a === 127) return true;
+  if (a === 0 && b === 0 && c === 0 && d === 0) return true;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function parseIpv6Groups(host) {
+  if (!host.includes(":")) return null;
+  const doubleColonParts = host.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side) => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const groups = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const octets = parseIpv4Octets(tok);
+        if (!octets) return null;
+        groups.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        groups.push(parseInt(tok, 16));
+      }
+    }
+    return groups;
+  };
+
+  const left = parseSide(doubleColonParts[0]);
+  if (!left) return null;
+  if (doubleColonParts.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+
+  const right = parseSide(doubleColonParts[1]);
+  if (!right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
+export function isPrivateOrLoopbackHost(hostname) {
+  if (typeof hostname !== "string") return false;
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  const zoneIdx = host.indexOf("%");
+  if (zoneIdx !== -1) host = host.slice(0, zoneIdx);
+  host = host.replace(/\.+$/, "");
+  if (!host) return false;
+
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) return isPrivateOrLoopbackIpv4(ipv4);
+
+  const ipv6 = parseIpv6Groups(host);
+  if (!ipv6) return false;
+
+  const allZero = ipv6.every((g) => g === 0);
+  if (allZero) return true;
+
+  const isLoopback6 = ipv6.slice(0, 7).every((g) => g === 0) && ipv6[7] === 1;
+  if (isLoopback6) return true;
+
+  if ((ipv6[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((ipv6[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+
+  const isIpv4Mapped = ipv6.slice(0, 5).every((g) => g === 0) && ipv6[5] === 0xffff;
+  if (isIpv4Mapped) {
+    return isPrivateOrLoopbackIpv4([
+      ipv6[6] >> 8,
+      ipv6[6] & 0xff,
+      ipv6[7] >> 8,
+      ipv6[7] & 0xff
+    ]);
+  }
+  return false;
+}
+
+export function shouldAllowRequestUrl({ url, sessionOrigin, allowExternal } = {}) {
+  if (typeof url !== "string" || !url.trim()) {
+    return { allow: false, reason: "blocked-offline" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { allow: false, reason: "blocked-offline" };
+  }
+
+  if (parsed.protocol === "data:" || parsed.protocol === "blob:") {
+    return { allow: true, reason: "inline" };
+  }
+
+  if (typeof sessionOrigin === "string" && sessionOrigin) {
+    try {
+      const sessionParsed = new URL(sessionOrigin);
+      if (parsed.origin === sessionParsed.origin) {
+        return { allow: true, reason: "session" };
+      }
+    } catch {
+      // Ignore invalid sessionOrigin
+    }
+  }
+
+  if (isPrivateOrLoopbackHost(parsed.hostname)) {
+    return { allow: false, reason: "blocked-private" };
+  }
+
+  const isNetworkScheme =
+    parsed.protocol === "http:" ||
+    parsed.protocol === "https:" ||
+    parsed.protocol === "ws:" ||
+    parsed.protocol === "wss:";
+  if (!isNetworkScheme) {
+    return { allow: false, reason: "blocked-offline" };
+  }
+
+  return allowExternal
+    ? { allow: true, reason: "external-allowed" }
+    : { allow: false, reason: "blocked-offline" };
+}
+
+export function buildOfflineCsp(sessionOrigin) {
+  const origin = typeof sessionOrigin === "string"
+    ? sessionOrigin.trim().replace(/\/+$/, "")
+    : "";
+  const originPart = origin ? `'self' ${origin}` : "'self'";
+  return [
+    `default-src ${originPart} data: blob: 'unsafe-inline'`,
+    `script-src ${originPart} data: blob: 'unsafe-inline' 'unsafe-eval'`,
+    `style-src ${originPart} data: blob: 'unsafe-inline'`,
+    `img-src ${originPart} data: blob:`,
+    `font-src ${originPart} data: blob:`,
+    `connect-src ${originPart} data: blob:`,
+    `media-src ${originPart} data: blob:`,
+    `frame-src ${originPart} data: blob:`,
+    `base-uri ${originPart}`,
+    `form-action ${originPart}`
+  ].join("; ");
+}
+
+function isPngSignature(buf) {
+  if (buf.length < PNG_SIG.length) return false;
+  for (let i = 0; i < PNG_SIG.length; i++) {
+    if (buf[i] !== PNG_SIG[i]) return false;
+  }
+  return true;
+}
+
+function parsePngDimensions(buf) {
+  if (buf.length < 24 || !isPngSignature(buf)) return null;
+  if (buf[12] !== 0x49 || buf[13] !== 0x48 || buf[14] !== 0x44 || buf[15] !== 0x52) {
+    return null;
+  }
+  const width = ((buf[16] << 24) | (buf[17] << 16) | (buf[18] << 8) | buf[19]) >>> 0;
+  const height = ((buf[20] << 24) | (buf[21] << 16) | (buf[22] << 8) | buf[23]) >>> 0;
+  if (width === 0 || height === 0) return null;
+  return { width, height };
+}
+
+function parseJpegDimensions(buf) {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset < buf.length) {
+    if (buf[offset] !== 0xff) return null;
+    while (offset < buf.length && buf[offset] === 0xff) offset++;
+    if (offset >= buf.length) return null;
+    const marker = buf[offset++];
+
+    if (marker === 0xd9 || marker === 0xda) return null; // EOI or SOS
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      continue;
+    }
+
+    if (offset + 1 >= buf.length) return null;
+    const segLen = (buf[offset] << 8) | buf[offset + 1];
+    if (segLen < 2 || offset + segLen > buf.length) return null;
+
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (offset + 6 >= buf.length || segLen < 7) return null;
+      const height = (buf[offset + 3] << 8) | buf[offset + 4];
+      const width = (buf[offset + 5] << 8) | buf[offset + 6];
+      if (width === 0 || height === 0) return null;
+      return { width, height };
+    }
+    offset += segLen;
+  }
+  return null;
+}
+
+export function parseImageDimensions(buf, mime) {
+  if (!(buf instanceof Uint8Array)) return null;
+  const cleanMime = typeof mime === "string" ? mime.toLowerCase().split(";")[0].trim() : "";
+  if (cleanMime === "image/png") return parsePngDimensions(buf);
+  if (cleanMime === "image/jpeg" || cleanMime === "image/jpg") return parseJpegDimensions(buf);
+  if (!cleanMime) {
+    return parsePngDimensions(buf) || parseJpegDimensions(buf);
+  }
+  return null;
+}
+
+export function computeFitScale({ imgW, imgH, viewW, viewH } = {}) {
+  if (
+    !Number.isFinite(imgW) || !Number.isFinite(imgH) ||
+    !Number.isFinite(viewW) || !Number.isFinite(viewH) ||
+    imgW <= 0 || imgH <= 0 || viewW <= 0 || viewH <= 0
+  ) {
+    return 1;
+  }
+  return Math.min(1, viewW / imgW, viewH / imgH);
+}
+
+export function selectFramesToDelete(files, keepCount = 3) {
+  if (!Array.isArray(files) || files.length === 0) return [];
+  const keep = Number.isFinite(keepCount) && keepCount >= 0 ? Math.floor(keepCount) : 3;
+  const parsed = [];
+  for (const name of files) {
+    if (typeof name !== "string") continue;
+    const match = FRAME_SEQ_RE.exec(name);
+    if (!match) continue;
+    parsed.push({ name, seq: Number(match[1]) });
+  }
+  parsed.sort((a, b) => a.seq - b.seq);
+  const deleteCount = Math.max(0, parsed.length - keep);
+  return parsed.slice(0, deleteCount).map((item) => item.name);
+}
+
+export function selectMediaCacheToDelete(
+  entries,
+  maxFiles = 16,
+  maxBytes = 64 * 1024 * 1024
+) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const fileCap = Number.isFinite(maxFiles) && maxFiles >= 0 ? Math.floor(maxFiles) : 16;
+  const byteCap = Number.isFinite(maxBytes) && maxBytes >= 0 ? maxBytes : 64 * 1024 * 1024;
+
+  const sorted = [...entries].sort((a, b) => (Number(a?.lastUsed) || 0) - (Number(b?.lastUsed) || 0));
+  let remainingCount = sorted.length;
+  let remainingBytes = sorted.reduce((sum, entry) => sum + (Number(entry?.bytes) || 0), 0);
+
+  const toDelete = [];
+  for (const entry of sorted) {
+    if (remainingCount <= fileCap && remainingBytes <= byteCap) break;
+    if (typeof entry?.name === "string" && entry.name) {
+      toDelete.push(entry.name);
+    }
+    remainingCount--;
+    remainingBytes -= Number(entry?.bytes) || 0;
+  }
+  return toDelete;
+}
+
+export function formatByteSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx++;
+  }
+  const formatted = value < 10 ? value.toFixed(1).replace(/\.0$/, "") : String(Math.round(value));
+  return `${formatted} ${units[unitIdx]}`;
+}
+
+export function formatBreadcrumb(root, relPath) {
+  const cleanRoot = typeof root === "string"
+    ? root.replace(/\\/g, "/").replace(/\/+$/, "")
+    : "";
+  const rootParts = cleanRoot.split("/").filter(Boolean);
+  const rootName = rootParts.length > 0 ? rootParts[rootParts.length - 1] : (cleanRoot ? "/" : "");
+  const relParts = typeof relPath === "string"
+    ? relPath.replace(/\\/g, "/").split("/").filter((s) => s && s !== ".")
+    : [];
+  return [rootName, ...relParts].filter(Boolean).join(" › ");
+}
+
+export function buildPreviewProps({
+  mode = "pane",
+  root = "",
+  path = "",
+  on = null,
+  allowExternal = false,
+  colorScheme = "light",
+  zoomPercent = 100
+} = {}) {
+  return {
+    previewMode: mode,
+    root,
+    path,
+    on: on ?? null,
+    allowExternal: Boolean(allowExternal),
+    colorScheme: colorScheme === "dark" ? "dark" : "light",
+    zoomPercent: Number.isFinite(zoomPercent) ? zoomPercent : 100
+  };
+}
+
+export function resolveShortcutAction(event, isOverlayWindow = false) {
+  const rawKey = event?.key;
+  if (typeof rawKey !== "string" || !rawKey) return null;
+  const key = rawKey.toLowerCase();
+  const mods = event?.modifiers || {};
+  const primary = Boolean(mods.control || mods.platform);
+  const alt = Boolean(mods.alt);
+  const shift = Boolean(mods.shift);
+
+  if (key === "escape") {
+    return isOverlayWindow && !primary && !alt ? { type: "close_overlay" } : null;
+  }
+  if (primary && !alt && !shift && key === "c") {
+    return { type: "copy" };
+  }
+  if ((primary && !alt && !shift && key === "r") || (!primary && !alt && !shift && key === "f5")) {
+    return { type: "reload" };
+  }
+  if (primary && !alt && (key === "=" || key === "+" || key === "equal" || key === "plus")) {
+    return { type: "zoom_in" };
+  }
+  if (primary && !alt && (key === "-" || key === "_" || key === "minus")) {
+    return { type: "zoom_out" };
+  }
+  if (primary && !alt && !shift && key === "0") {
+    return { type: "zoom_reset" };
+  }
+  if (!primary && alt && !shift && (key === "arrowleft" || key === "left")) {
+    return { type: "back" };
+  }
+  if (!primary && alt && !shift && (key === "arrowright" || key === "right")) {
+    return { type: "forward" };
+  }
+  return null;
 }
 
 export function boundFileText(text) {
