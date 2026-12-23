@@ -1416,6 +1416,54 @@ function defaultSpawnDaemon(lockfilePath, framesDir) {
   child.unref();
 }
 
+const STARTUP_LOCK_STALE_MS = 15_000;
+
+async function acquireStartupLock(lockfilePath, staleMs = STARTUP_LOCK_STALE_MS) {
+  const sentinelPath = `${lockfilePath}.starting`;
+  await fsp.mkdir(path.dirname(sentinelPath), { recursive: true });
+  const sentinelToken = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString("hex")}`;
+
+  const tryCreate = async () => {
+    const handle = await fsp.open(sentinelPath, "wx");
+    try {
+      await handle.writeFile(sentinelToken, "utf8");
+    } catch (err) {
+      await handle.close().catch(() => {});
+      await fsp.unlink(sentinelPath).catch(() => {});
+      throw err;
+    }
+    await handle.close().catch(() => {});
+    return async () => {
+      try {
+        const current = await fsp.readFile(sentinelPath, "utf8");
+        if (current === sentinelToken) {
+          await fsp.unlink(sentinelPath).catch(() => {});
+        }
+      } catch {
+        // Already removed or replaced
+      }
+    };
+  };
+
+  try {
+    return await tryCreate();
+  } catch (err) {
+    if (err?.code !== "EEXIST") throw err;
+    try {
+      const st = await fsp.stat(sentinelPath);
+      if (Date.now() - st.mtimeMs > staleMs) {
+        await fsp.unlink(sentinelPath).catch(() => {});
+        return await tryCreate();
+      }
+    } catch (innerErr) {
+      if (innerErr?.code !== "EEXIST" && innerErr?.code !== "ENOENT") {
+        throw innerErr;
+      }
+    }
+    return null;
+  }
+}
+
 export async function ensurePreviewDaemon(
   lockfilePath,
   {
@@ -1423,7 +1471,8 @@ export async function ensurePreviewDaemon(
     expectedVersion = DAEMON_VERSION,
     fetchImpl = globalThis.fetch,
     spawnDaemon = defaultSpawnDaemon,
-    timeoutMs = 5000
+    timeoutMs = 5000,
+    startupLockStaleMs = STARTUP_LOCK_STALE_MS
   } = {}
 ) {
   const existing = await readLockfile(lockfilePath);
@@ -1432,33 +1481,60 @@ export async function ensurePreviewDaemon(
     if (health && health.version === expectedVersion) {
       return existing;
     }
-    if (health && health.version !== expectedVersion) {
-      try {
-        await fetchImpl(`http://127.0.0.1:${existing.port}/shutdown`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${existing.token}`,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({ force: false }),
-          signal: AbortSignal.timeout(500)
-        });
-      } catch {
-        // Ignore if unable to stop outdated daemon
-      }
-    }
   }
-
-  await spawnDaemon(lockfilePath, framesDir);
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    const release = await acquireStartupLock(lockfilePath, startupLockStaleMs);
+    if (release) {
+      try {
+        const current = await readLockfile(lockfilePath);
+        if (current) {
+          const health = await probeHealth(current, 500, fetchImpl);
+          if (health && health.version === expectedVersion) {
+            return current;
+          }
+          if (health && health.version !== expectedVersion) {
+            try {
+              await fetchImpl(`http://127.0.0.1:${current.port}/shutdown`, {
+                method: "POST",
+                headers: {
+                  Authorization: `Bearer ${current.token}`,
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify({ force: false }),
+                signal: AbortSignal.timeout(500)
+              });
+            } catch {
+              // Ignore if unable to stop outdated daemon
+            }
+          }
+        }
+
+        await spawnDaemon(lockfilePath, framesDir);
+
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 50));
+          const fresh = await readLockfile(lockfilePath);
+          if (!fresh) continue;
+          const health = await probeHealth(fresh, 500, fetchImpl);
+          if (health && health.version === expectedVersion) {
+            return fresh;
+          }
+        }
+        break;
+      } finally {
+        await release();
+      }
+    }
+
     await new Promise((r) => setTimeout(r, 50));
     const fresh = await readLockfile(lockfilePath);
-    if (!fresh) continue;
-    const health = await probeHealth(fresh, 500, fetchImpl);
-    if (health && health.version === expectedVersion) {
-      return fresh;
+    if (fresh) {
+      const health = await probeHealth(fresh, 500, fetchImpl);
+      if (health && health.version === expectedVersion) {
+        return fresh;
+      }
     }
   }
 

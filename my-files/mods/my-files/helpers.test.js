@@ -286,12 +286,16 @@ test("isPrivateOrLoopbackHost and shouldAllowRequestUrl enforce offline and priv
   const ipBMax = [172, 31, 255, 254].join(".");
   const ipBOut = [172, 32, 0, 1].join(".");
   const ipC = [192, 168, 1, 1].join(".");
+  const ipLinkLocal = [169, 254, 169, 254].join(".");
+  const ipThisNet = [0, 1, 2, 3].join(".");
 
   assert.equal(isPrivateOrLoopbackHost("localhost"), true);
   assert.equal(isPrivateOrLoopbackHost("app.localhost"), true);
   assert.equal(isPrivateOrLoopbackHost("127.0.0.1"), true);
   assert.equal(isPrivateOrLoopbackHost("127.1.2.3"), true);
   assert.equal(isPrivateOrLoopbackHost("0.0.0.0"), true);
+  assert.equal(isPrivateOrLoopbackHost(ipThisNet), true);
+  assert.equal(isPrivateOrLoopbackHost(ipLinkLocal), true);
   assert.equal(isPrivateOrLoopbackHost("::1"), true);
   assert.equal(isPrivateOrLoopbackHost("[::1]"), true);
   assert.equal(isPrivateOrLoopbackHost("::"), true);
@@ -299,6 +303,7 @@ test("isPrivateOrLoopbackHost and shouldAllowRequestUrl enforce offline and priv
   assert.equal(isPrivateOrLoopbackHost("fd12:3456::1"), true);
   assert.equal(isPrivateOrLoopbackHost("fe80::1%eth0"), true);
   assert.equal(isPrivateOrLoopbackHost(`::ffff:${ipC}`), true);
+  assert.equal(isPrivateOrLoopbackHost(`::ffff:${ipLinkLocal}`), true);
   assert.equal(isPrivateOrLoopbackHost(ipA), true);
   assert.equal(isPrivateOrLoopbackHost(ipB), true);
   assert.equal(isPrivateOrLoopbackHost(ipBMax), true);
@@ -325,6 +330,8 @@ test("isPrivateOrLoopbackHost and shouldAllowRequestUrl enforce offline and priv
     "http://localhost:8080/",
     "http://sub.localhost:3000/api",
     "http://[::1]/",
+    `http://${ipThisNet}/`,
+    `http://${ipLinkLocal}/`,
     `http://${ipA}/`,
     `http://${ipB}/`,
     `http://${ipC}/`

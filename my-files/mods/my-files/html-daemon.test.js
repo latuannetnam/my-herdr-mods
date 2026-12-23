@@ -30,7 +30,8 @@ import {
 
 import {
   DAEMON_VERSION,
-  startPreviewDaemon
+  startPreviewDaemon,
+  ensurePreviewDaemon
 } from "./html-preview-daemon.mjs";
 import { createHtmlPreviewClient } from "./html-client.js";
 
@@ -1275,10 +1276,20 @@ describe("SessionAssetServer (local jail & CSP)", () => {
       assert.ok(body.includes("<style>rect{fill:red}</style>"));
       assert.ok(body.includes("<script>window.__ok=1;</script>"));
 
-      // Image subresource fetch gets raw SVG
-      const imgRes = await sendRawHttpGet(port, "/diagram.svg", { "Sec-Fetch-Dest": "image" });
-      assert.equal(imgRes.status, 200);
-      assert.match(String(imgRes.headers["content-type"]), /^image\/svg\+xml/);
+      // Image and non-document subresource fetches get raw SVG; document/iframe navigations get wrapped HTML
+      for (const dest of ["image", "empty", "object"]) {
+        const subRes = await sendRawHttpGet(port, "/diagram.svg", { "Sec-Fetch-Dest": dest });
+        assert.equal(subRes.status, 200, `Sec-Fetch-Dest: ${dest} should return 200`);
+        assert.match(String(subRes.headers["content-type"]), /^image\/svg\+xml/, `Sec-Fetch-Dest: ${dest} should return raw SVG`);
+        assert.equal(subRes.body.toString("utf8"), svgContent);
+      }
+
+      for (const dest of ["document", "iframe"]) {
+        const navRes = await sendRawHttpGet(port, "/diagram.svg", { "Sec-Fetch-Dest": dest });
+        assert.equal(navRes.status, 200, `Sec-Fetch-Dest: ${dest} should return 200`);
+        assert.match(String(navRes.headers["content-type"]), /^text\/html/, `Sec-Fetch-Dest: ${dest} should return wrapped HTML`);
+        assert.ok(navRes.body.toString("utf8").includes("svg-stage"));
+      }
 
       const escaped = wrapSvgDocument("<svg></svg>", "<img src=x onerror=1>");
       assert.ok(escaped.includes("&lt;img src=x onerror=1&gt;"));
@@ -2747,6 +2758,43 @@ describe("html-preview-daemon", () => {
       assert.equal(gone?.status, 404, "passive polls and 404s must not extend idle expiry");
     } finally {
       await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates concurrent ensurePreviewDaemon callers so only one daemon spawns", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-ensure-race-"));
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+    let spawnCount = 0;
+    let spawnedDaemon = null;
+
+    const spawnDaemon = async (lp, fd) => {
+      spawnCount += 1;
+      await new Promise((r) => setTimeout(r, 120));
+      spawnedDaemon = await startPreviewDaemon({
+        lockfilePath: lp,
+        framesDir: fd,
+        browserController: fakeBrowser,
+        idleTimeoutMs: 60_000
+      });
+    };
+
+    try {
+      const [info1, info2] = await Promise.all([
+        ensurePreviewDaemon(lockfilePath, { framesDir, spawnDaemon, timeoutMs: 5000 }),
+        ensurePreviewDaemon(lockfilePath, { framesDir, spawnDaemon, timeoutMs: 5000 })
+      ]);
+
+      assert.equal(spawnCount, 1, "concurrent --ensure callers must spawn only one daemon");
+      assert.equal(info1.pid, spawnedDaemon.pid);
+      assert.equal(info1.port, spawnedDaemon.port);
+      assert.equal(info1.token, spawnedDaemon.token);
+      assert.deepEqual(info2, info1);
+      assert.equal(fs.existsSync(`${lockfilePath}.starting`), false, "startup sentinel must be cleaned up");
+    } finally {
+      await spawnedDaemon?.close().catch(() => {});
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

@@ -804,7 +804,9 @@ export class SessionAssetServer {
     let body = asset.body;
     let contentType = asset.mime;
     const secFetchDest = String(req.headers["sec-fetch-dest"] || "").toLowerCase();
-    const wantsRawSvg = searchParams.get("raw") === "1" || secFetchDest === "image";
+    const wantsRawSvg =
+      searchParams.get("raw") === "1" ||
+      (secFetchDest !== "" && secFetchDest !== "document" && secFetchDest !== "iframe");
     if (isSvgPath(cleanRel) && !wantsRawSvg) {
       const wrapped = wrapSvgDocument(
         body.toString("utf8"),

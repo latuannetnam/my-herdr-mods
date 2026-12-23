@@ -1631,7 +1631,7 @@ export default class Files extends View {
     if (!this.file || !this.root) return;
     const launchProps = this.buildLaunchProps("pane");
     if (this.role === "sidebar") {
-      this.show(null, cx, false, { keepPaused: true });
+      this.show(null, cx, false, { keepPaused: false });
       cx.notify();
     } else if (this.role === "window" && this.initProps?.overlay) {
       this.imageGen += 1;
@@ -1650,7 +1650,7 @@ export default class Files extends View {
     if (!this.file || !this.root) return;
     const launchProps = this.buildLaunchProps("window");
     if (this.role === "sidebar") {
-      this.show(null, cx, false, { keepPaused: true });
+      this.show(null, cx, false, { keepPaused: false });
       cx.notify();
     }
     openOverlay({
