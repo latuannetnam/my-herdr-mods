@@ -105,59 +105,76 @@ function joinPath(...parts) {
   return cleaned[0] === sep ? sep + cleaned.slice(1).join(sep) : cleaned.join(sep);
 }
 
+function isWindowsStylePath(p) {
+  return window()?.platform === "windows" || /^[a-zA-Z]:[\\/]/.test(String(p || ""));
+}
+
+function normalizePathForCompare(p, isWindows) {
+  let norm = String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  if (isWindows) norm = norm.toLowerCase();
+  return norm;
+}
+
+function isInsideDir(candidatePath, dirPath) {
+  const win = isWindowsStylePath(dirPath) || isWindowsStylePath(candidatePath);
+  const cand = normalizePathForCompare(candidatePath, win);
+  const base = normalizePathForCompare(dirPath, win);
+  if (!base) return false;
+  return cand === base || cand.startsWith(base + "/");
+}
+
+function stripRootPrefix(root, targetFull) {
+  const win = isWindowsStylePath(root) || isWindowsStylePath(targetFull);
+  const base = normalizePathForCompare(root, win);
+  const fullRaw = String(targetFull || "").replace(/\\/g, "/");
+  const fullCmp = win ? fullRaw.toLowerCase() : fullRaw;
+  if (!base || !fullCmp.startsWith(base + "/")) return null;
+  return fullRaw.slice(base.length + 1);
+}
+
+function inferJailRoot(root, requestedRelPath, daemonEntryPath) {
+  if (!root || !requestedRelPath || !daemonEntryPath) return null;
+  const win = isWindowsStylePath(root);
+  const reqNorm = String(requestedRelPath).replace(/\\/g, "/").replace(/^\/+/, "");
+  const entryNorm = String(daemonEntryPath).replace(/\\/g, "/").replace(/^\/+/, "");
+  const reqCmp = win ? reqNorm.toLowerCase() : reqNorm;
+  const entryCmp = win ? entryNorm.toLowerCase() : entryNorm;
+  if (entryCmp === reqCmp) return root;
+  const suffix = "/" + reqCmp;
+  if (!entryCmp.endsWith(suffix)) return null;
+  const prefixRaw = entryNorm.slice(0, entryNorm.length - suffix.length);
+  const prefixSegs = prefixRaw.split("/").filter(Boolean);
+  if (prefixSegs.length === 0) return root;
+
+  const rootNorm = String(root).replace(/\\/g, "/").replace(/\/+$/, "");
+  const rootSegs = rootNorm.split("/").filter(Boolean);
+  if (rootSegs.length < prefixSegs.length) return null;
+  for (let i = 0; i < prefixSegs.length; i++) {
+    const rs = rootSegs[rootSegs.length - prefixSegs.length + i];
+    const ps = prefixSegs[i];
+    if ((win ? rs.toLowerCase() : rs) !== (win ? ps.toLowerCase() : ps)) {
+      return null;
+    }
+  }
+  const kept = rootSegs.slice(0, rootSegs.length - prefixSegs.length);
+  let base = (rootNorm.startsWith("/") ? "/" : "") + kept.join("/");
+  if (win) base = base.replace(/\//g, "\\");
+  return base || (rootNorm.startsWith("/") ? "/" : root);
+}
+
 function resolveDisplayBreadcrumb(root, currentPath, fallbackFile) {
   const rel = currentPath || fallbackFile || "";
   if (!rel) return root?.split(/[\\/]/).pop() ?? "";
-  const rootNorm = String(root || "").replace(/\\/g, "/").replace(/\/+$/, "");
-  const relNorm = String(rel).replace(/\\/g, "/").replace(/^\/+/, "");
-  const rootSegs = rootNorm.split("/").filter(Boolean);
-  const relSegs = relNorm.split("/").filter(Boolean);
-  let overlap = 0;
-  const maxOverlap = Math.min(rootSegs.length, relSegs.length);
-  for (let len = maxOverlap; len >= 1; len--) {
-    let matches = true;
-    for (let i = 0; i < len; i++) {
-      if (rootSegs[rootSegs.length - len + i] !== relSegs[i]) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) {
-      overlap = len;
-      break;
-    }
-  }
-  const baseRoot = overlap > 0
-    ? (rootNorm.startsWith("/") ? "/" : "") + rootSegs.slice(0, rootSegs.length - overlap).join("/")
-    : rootNorm;
-  return formatBreadcrumb(baseRoot || rootNorm, relNorm);
+  const stripped = stripRootPrefix(root, rel);
+  return formatBreadcrumb(root, stripped !== null ? stripped : rel);
 }
 
-function resolveFullFilePath(root, repoRoot, currentPath, fallbackFile) {
-  if (repoRoot && currentPath) return joinPath(repoRoot, currentPath);
-  if (currentPath && root) {
-    const winRoot = String(root).includes("\\");
-    const rootNorm = String(root).replace(/\\/g, "/").replace(/\/+$/, "");
-    const relNorm = String(currentPath).replace(/\\/g, "/").replace(/^\/+/, "");
-    const rootSegs = rootNorm.split("/").filter(Boolean);
-    const relSegs = relNorm.split("/").filter(Boolean);
-    for (let len = Math.min(rootSegs.length, relSegs.length); len >= 1; len--) {
-      let matches = true;
-      for (let i = 0; i < len; i++) {
-        if (rootSegs[rootSegs.length - len + i] !== relSegs[i]) {
-          matches = false;
-          break;
-        }
-      }
-      if (matches) {
-        let prefix = (rootNorm.startsWith("/") ? "/" : "") + rootSegs.slice(0, rootSegs.length - len).join("/");
-        if (winRoot) prefix = prefix.replace(/\//g, "\\");
-        return joinPath(prefix || (rootNorm.startsWith("/") ? "/" : ""), relNorm);
-      }
-    }
-    return joinPath(root, currentPath);
+function resolveFullFilePath(root, knownJailRoot, currentPath, fallbackFile) {
+  if (knownJailRoot && currentPath) return joinPath(knownJailRoot, currentPath);
+  if (root && fallbackFile && (!currentPath || currentPath === fallbackFile)) {
+    return joinPath(root, fallbackFile);
   }
-  if (root && fallbackFile) return joinPath(root, fallbackFile);
+  if (root && currentPath) return joinPath(root, currentPath);
   return fallbackFile || currentPath || "";
 }
 
@@ -345,12 +362,14 @@ export default class Files extends View {
     this.sessionHibernated = false;
     this.resumingSession = false;
     this.openedInBrowser = false;
+    this.browserSessionIds = new Set();
     this.previewUrl = null;
     this.framePath = null;
     this.frameSeq = 0;
     this.frameWidth = 0;
     this.frameHeight = 0;
     this.currentPath = "";
+    this.currentPathFromDaemon = false;
     this.pageTitle = "";
     this.cursor = "default";
     this.blockedExternal = 0;
@@ -363,7 +382,9 @@ export default class Files extends View {
     this.fallbackSimpleHtml = false;
     this.simpleHtmlText = null;
     this.repoRoot = null;
+    this.jailRoot = null;
     this.linkedMarkdownReturn = null;
+    this.linkedMarkdownDisplayPath = "";
     this.allowExternalByPath = new Map();
     this.colorSchemeByPath = new Map();
     this.zoomByPath = new Map();
@@ -387,6 +408,7 @@ export default class Files extends View {
     this.flushingWheel = false;
     this.pollGen = 0;
     this.pollAbort = null;
+    this.sidebarWatchHandle = null;
     this.standaloneWatchHandle = null;
     this.standaloneWatchedRoot = null;
     this.closing = false;
@@ -433,6 +455,10 @@ export default class Files extends View {
       try { this.resizeTimer.cancel(); } catch {}
       this.resizeTimer = null;
     }
+    if (this.sidebarWatchHandle) {
+      try { this.sidebarWatchHandle.cancel(); } catch {}
+      this.sidebarWatchHandle = null;
+    }
     if (this.standaloneWatchHandle) {
       try { this.standaloneWatchHandle.cancel(); } catch {}
       this.standaloneWatchHandle = null;
@@ -440,12 +466,12 @@ export default class Files extends View {
     const client = this.daemonClient;
     const targets = new Map();
     if (this.sessionId) {
-      targets.set(this.sessionId, Boolean(this.openedInBrowser));
+      targets.set(this.sessionId, Boolean(this.openedInBrowser || this.browserSessionIds.has(this.sessionId)));
       this.sessionId = null;
     }
     for (const snap of this.saved.values()) {
       if (snap?.sessionId && !targets.has(snap.sessionId)) {
-        targets.set(snap.sessionId, Boolean(snap.openedInBrowser));
+        targets.set(snap.sessionId, Boolean(snap.openedInBrowser || this.browserSessionIds.has(snap.sessionId)));
       }
     }
     if (!client || targets.size === 0) return;
@@ -573,7 +599,8 @@ export default class Files extends View {
     if (!sessionId || !this.daemonClient) return Promise.resolve();
     const client = this.daemonClient;
     const abort = createAbortHandle();
-    const call = (forcePause || openedInBrowser)
+    const keepForBrowser = Boolean(openedInBrowser || this.browserSessionIds.has(sessionId));
+    const call = (forcePause || keepForBrowser)
       ? client.pause(sessionId, abort.signal)
       : client.close(sessionId, abort.signal);
     return call.catch(() => null);
@@ -590,20 +617,28 @@ export default class Files extends View {
     this.sessionPaused = false;
     this.sessionHibernated = false;
     this.openedInBrowser = false;
+    this.reloadingHtml = false;
     this.previewUrl = null;
     this.framePath = null;
     this.frameSeq = 0;
     this.frameWidth = 0;
     this.frameHeight = 0;
     this.currentPath = "";
+    this.currentPathFromDaemon = false;
+    this.jailRoot = null;
     this.pageTitle = "";
     this.cursor = "default";
     this.blockedExternal = 0;
     this.canGoBack = false;
     this.canGoForward = false;
+    this.lastSentCssW = 0;
+    this.lastSentCssH = 0;
+    this.lastSentDpr = 0;
     this.htmlError = null;
     this.fallbackSimpleHtml = false;
     this.simpleHtmlText = null;
+    this.linkedMarkdownReturn = null;
+    this.linkedMarkdownDisplayPath = "";
     this.dragging = false;
     this.pendingWheelX = 0;
     this.pendingWheelY = 0;
@@ -688,6 +723,7 @@ export default class Files extends View {
     }
     if (typeof res.currentPath === "string" && res.currentPath && res.currentPath !== this.currentPath) {
       this.currentPath = res.currentPath;
+      this.currentPathFromDaemon = true;
       changed = true;
     }
     if (typeof res.title === "string" && res.title !== this.pageTitle) {
@@ -772,11 +808,11 @@ export default class Files extends View {
 
     cx.spawn(async cx2 => {
       try {
-        const client = await this.ensureDaemonClient();
+        let activeClient = await this.ensureDaemonClient();
         if (this.sessionGen !== expectedGen || this.closing) return;
         let res;
         try {
-          res = await client.openSession({
+          res = await activeClient.openSession({
             root,
             path: filePath,
             on,
@@ -793,7 +829,8 @@ export default class Files extends View {
             this.daemonClient = null;
             const freshClient = await this.ensureDaemonClient();
             if (this.sessionGen !== expectedGen || this.closing) return;
-            res = await freshClient.openSession({
+            activeClient = freshClient;
+            res = await activeClient.openSession({
               root,
               path: filePath,
               on,
@@ -811,13 +848,13 @@ export default class Files extends View {
         }
         if (this.sessionGen !== expectedGen || this.closing) {
           if (res?.sessionId) {
-            client.close(res.sessionId).catch(() => null);
+            activeClient.close(res.sessionId).catch(() => null);
           }
           return;
         }
         this.sessionId = res.sessionId;
         this.previewUrl = res.previewUrl || null;
-        this.openedInBrowser = false;
+        this.openedInBrowser = this.browserSessionIds.has(res.sessionId);
         this.lastSentCssW = res.width || width;
         this.lastSentCssH = res.height || height;
         this.lastSentDpr = dpr;
@@ -827,6 +864,9 @@ export default class Files extends View {
         this.frameHeight = res.height || height;
         this.pageTitle = res.title || "";
         this.currentPath = res.currentPath || filePath;
+        this.currentPathFromDaemon = Boolean(res.currentPath);
+        const inferred = inferJailRoot(root, filePath, res.currentPath);
+        if (inferred) this.jailRoot = inferred;
         this.blockedExternal = typeof res.blockedExternal === "number" ? res.blockedExternal : 0;
         this.cursor = res.cursor || "default";
         this.colorScheme = res.colorScheme === "dark" ? "dark" : "light";
@@ -914,14 +954,12 @@ export default class Files extends View {
   }
 
   handleMarkdownNavigation(markdownRelPath, cx) {
-    const targetFull = resolveFullFilePath(this.root, this.repoRoot, markdownRelPath, null);
+    const knownJailRoot = this.jailRoot || this.repoRoot;
+    const targetFull = resolveFullFilePath(this.root, knownJailRoot, markdownRelPath, null);
     this.pauseHtmlSession(cx);
     if (this.role === "sidebar") {
-      // Compute path relative to sidebar root when possible; otherwise read via full path override.
-      const rootNorm = String(this.root || "").replace(/\\/g, "/").replace(/\/+$/, "");
-      const fullNorm = String(targetFull).replace(/\\/g, "/");
-      if (rootNorm && fullNorm.startsWith(rootNorm + "/")) {
-        const rel = fullNorm.slice(rootNorm.length + 1);
+      const rel = stripRootPrefix(this.root, targetFull);
+      if (rel !== null) {
         const segs = rel.split("/");
         segs.pop();
         for (let i = 1; i <= segs.length; i++) {
@@ -934,12 +972,13 @@ export default class Files extends View {
           currentPath: this.currentPath,
           sessionId: this.sessionId
         };
+        this.linkedMarkdownDisplayPath = markdownRelPath;
         this.isHtml = false;
         this.isMarkdown = true;
         this.viewMode = "preview";
         this.rawText = null;
         this.fileError = null;
-        this.loadRawTextAbsolute(targetFull, cx);
+        this.loadRawTextAbsolute(targetFull, cx, markdownRelPath);
       }
       cx.notify();
       return;
@@ -950,12 +989,13 @@ export default class Files extends View {
       currentPath: this.currentPath,
       sessionId: this.sessionId
     };
+    this.linkedMarkdownDisplayPath = markdownRelPath;
     this.isHtml = false;
     this.isMarkdown = true;
     this.viewMode = "preview";
     this.rawText = null;
     this.fileError = null;
-    this.loadRawTextAbsolute(targetFull, cx);
+    this.loadRawTextAbsolute(targetFull, cx, markdownRelPath);
     cx.notify();
   }
 
@@ -963,7 +1003,8 @@ export default class Files extends View {
     const ret = this.linkedMarkdownReturn;
     if (!ret) return;
     this.linkedMarkdownReturn = null;
-    this.code?.release(); this.code = null; this.rawText = null; this.fileError = null;
+    this.linkedMarkdownDisplayPath = "";
+    this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.fileError = null;
     this.file = ret.file;
     this.currentPath = ret.currentPath || ret.file;
     this.isMarkdown = false;
@@ -1236,12 +1277,19 @@ export default class Files extends View {
     const sessionId = this.sessionId;
     const client = this.daemonClient;
     const fallbackUrl = this.previewUrl;
+    const wasAlreadyMarked = this.browserSessionIds.has(sessionId);
+    this.browserSessionIds.add(sessionId);
+    if (this.sessionId === sessionId) this.openedInBrowser = true;
     cx.spawn(async () => {
       try {
         const res = await client.markExternalBrowser(sessionId);
-        this.openedInBrowser = true;
+        if (this.sessionId === sessionId) this.openedInBrowser = true;
         openUrlInOsBrowser(res?.previewUrl || fallbackUrl);
       } catch {
+        if (!wasAlreadyMarked) {
+          this.browserSessionIds.delete(sessionId);
+          if (this.sessionId === sessionId) this.openedInBrowser = false;
+        }
         if (fallbackUrl) openUrlInOsBrowser(fallbackUrl);
       }
     });
@@ -1279,10 +1327,22 @@ export default class Files extends View {
   }
 
   buildLaunchProps(mode) {
+    const knownJailRoot = this.jailRoot || this.repoRoot;
+    let launchRoot = this.root || "";
+    let launchPath = this.file || "";
+    if (this.currentPathFromDaemon && this.currentPath) {
+      if (knownJailRoot) {
+        launchRoot = knownJailRoot;
+        launchPath = this.currentPath;
+      } else if (this.currentPath === this.file) {
+        launchRoot = this.root || "";
+        launchPath = this.file || "";
+      }
+    }
     const base = buildPreviewProps({
       mode,
-      root: this.repoRoot || this.root || "",
-      path: this.currentPath || this.file || "",
+      root: launchRoot,
+      path: launchPath,
       on: this.on ?? null,
       allowExternal: this.allowExternal,
       colorScheme: this.colorScheme,
@@ -1340,9 +1400,15 @@ export default class Files extends View {
     }
     this.viewMode = "raw";
     this.fallbackSimpleHtml = false;
-    const fullPath = resolveFullFilePath(this.root, this.repoRoot, this.currentPath, this.file);
+    const knownJailRoot = this.jailRoot || this.repoRoot;
+    const fullPath = this.linkedMarkdownReturn && this.rawFilePath
+      ? this.rawFilePath
+      : resolveFullFilePath(this.root, knownJailRoot, this.currentPath, this.file);
+    const displayPath = this.linkedMarkdownReturn
+      ? (this.linkedMarkdownDisplayPath || this.file)
+      : (this.currentPath || this.file);
     if (fullPath && (this.rawText === null || this.rawFilePath !== fullPath)) {
-      this.loadRawTextAbsolute(fullPath, cx);
+      this.loadRawTextAbsolute(fullPath, cx, displayPath);
     }
     cx.notify();
   }
@@ -1360,7 +1426,7 @@ export default class Files extends View {
   activateSimpleHtmlFallback(cx) {
     this.fallbackSimpleHtml = true;
     this.viewMode = "preview";
-    const fullPath = resolveFullFilePath(this.root, this.repoRoot, this.currentPath, this.file);
+    const fullPath = resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, this.currentPath, this.file);
     if (this.simpleHtmlText === null && fullPath) {
       const on = this.on;
       cx.spawn(async cx2 => {
@@ -1416,6 +1482,7 @@ export default class Files extends View {
   startStandaloneWatch(cx) {
     if (this.on || !this.root || this.standaloneWatchedRoot === this.root) return;
     const root = this.root;
+    const framesDir = this.daemonPaths().framesDir;
     this.standaloneWatchedRoot = root;
     cx.spawn(async cx2 => {
       try {
@@ -1425,13 +1492,18 @@ export default class Files extends View {
           const changed = await watch;
           if (this.closing || this.standaloneWatchedRoot !== root) break;
           if (!Array.isArray(changed) || changed.length === 0) break;
-          const relevant = changed.some(p => !String(p).includes("my-files-preview"));
+          const relevant = changed.some(p => !isInsideDir(p, framesDir));
           if (!relevant) continue;
           if (this.isHtml && this.viewMode === "preview" && this.shouldPreviewBeActive()) {
             this.reloadHtmlSession(cx2, true);
           } else if (this.isMarkdown || this.viewMode === "raw") {
-            const fullPath = resolveFullFilePath(this.root, this.repoRoot, this.currentPath, this.file);
-            if (fullPath) this.loadRawTextAbsolute(fullPath, cx2);
+            const fullPath = this.linkedMarkdownReturn && this.rawFilePath
+              ? this.rawFilePath
+              : resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, this.currentPath, this.file);
+            const displayPath = this.linkedMarkdownReturn
+              ? (this.linkedMarkdownDisplayPath || this.file)
+              : (this.currentPath || this.file);
+            if (fullPath) this.loadRawTextAbsolute(fullPath, cx2, displayPath);
           }
         }
       } catch {
@@ -1467,18 +1539,23 @@ export default class Files extends View {
     if (this.on || this.watched === root) return;
     this.watched = root;
     const context = this.context;
+    const framesDir = this.daemonPaths().framesDir;
     cx.spawn(async cx2 => {
       try {
-        while (this.context === context) {
-          const changed = await watchFolder(root);
-          if (this.context !== context) break;
+        while (!this.closing && this.context === context) {
+          const watch = watchFolder(root);
+          this.sidebarWatchHandle = watch;
+          const changed = await watch;
+          if (this.closing || this.context !== context) break;
+          if (!Array.isArray(changed) || changed.length === 0) break;
           if (!this.current(context)) continue;
-          if (!Array.isArray(changed) || changed.length === 0) continue;
-          const relevant = changed.some(p => !String(p).includes("my-files-preview"));
+          const relevant = changed.some(p => !isInsideDir(p, framesDir));
           if (relevant) this.refresh(cx2, { fromWatch: true });
         }
       } catch {
         if (this.context === context) this.watched = null;
+      } finally {
+        if (this.sidebarWatchHandle) this.sidebarWatchHandle = null;
       }
     });
   }
@@ -1507,13 +1584,15 @@ export default class Files extends View {
           file: this.file,
           viewMode: this.viewMode,
           sessionId: this.sessionId,
-          openedInBrowser: this.openedInBrowser,
+          openedInBrowser: Boolean(this.openedInBrowser || (this.sessionId && this.browserSessionIds.has(this.sessionId))),
+          sessionHibernated: this.sessionHibernated,
           previewUrl: this.previewUrl,
           framePath: this.framePath,
           frameSeq: this.frameSeq,
           frameWidth: this.frameWidth,
           frameHeight: this.frameHeight,
           currentPath: this.currentPath,
+          currentPathFromDaemon: this.currentPathFromDaemon,
           pageTitle: this.pageTitle,
           cursor: this.cursor,
           blockedExternal: this.blockedExternal,
@@ -1521,7 +1600,14 @@ export default class Files extends View {
           canGoForward: this.canGoForward,
           allowExternal: this.allowExternal,
           colorScheme: this.colorScheme,
-          zoomPercent: this.zoomPercent
+          zoomPercent: this.zoomPercent,
+          lastSentCssW: this.lastSentCssW,
+          lastSentCssH: this.lastSentCssH,
+          lastSentDpr: this.lastSentDpr,
+          repoRoot: this.repoRoot,
+          jailRoot: this.jailRoot,
+          linkedMarkdownReturn: this.linkedMarkdownReturn,
+          linkedMarkdownDisplayPath: this.linkedMarkdownDisplayPath
         };
         if (this.sessionId && this.daemonClient) {
           this.pauseHtmlSession(cx);
@@ -1529,40 +1615,60 @@ export default class Files extends View {
         this.saved.set(this.context.key, snapshot);
       }
       const saved = this.saved.get(next);
+      this.saved.delete(next);
       this.context = { key: next, cwd, on };
       this.root = cwd;
       this.on = on;
       this.repoRoot = null;
+      this.jailRoot = null;
       this.entries = new Map();
       this.folders = new Set(saved?.folders);
       this.pending = new Set();
       this.marks = {};
       this.watched = null;
+      if (this.sidebarWatchHandle) {
+        try { this.sidebarWatchHandle.cancel(); } catch {}
+        this.sidebarWatchHandle = null;
+      }
       this.error = null;
       this.limited = false;
       this.loading = false;
       this.linkedMarkdownReturn = null;
+      this.linkedMarkdownDisplayPath = "";
       this.sessionGen += 1;
       this.stopLongPoll();
-      this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.fileError = null;
+      this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.rawLoading = false; this.fileError = null;
       this.sessionId = null; this.openingHtml = false; this.resumingSession = false; this.sessionPaused = false;
+      this.sessionHibernated = false; this.openedInBrowser = false; this.reloadingHtml = false;
+      this.previewUrl = null; this.framePath = null; this.frameSeq = 0; this.frameWidth = 0; this.frameHeight = 0;
+      this.currentPath = ""; this.currentPathFromDaemon = false; this.pageTitle = ""; this.cursor = "default";
+      this.blockedExternal = 0; this.canGoBack = false; this.canGoForward = false;
+      this.allowExternal = false; this.colorScheme = "light"; this.zoomPercent = 100;
+      this.lastSentCssW = 0; this.lastSentCssH = 0; this.lastSentDpr = 0;
       this.htmlError = null; this.fallbackSimpleHtml = false; this.simpleHtmlText = null;
+      this.dragging = false; this.pendingWheelX = 0; this.pendingWheelY = 0;
       this.file = null; this.isMarkdown = false; this.isHtml = false;
 
       if (saved?.file) {
         this.file = saved.file;
         this.viewMode = saved.viewMode || "preview";
-        this.isHtml = isHtmlOrSvg(saved.file);
-        this.isMarkdown = isMarkdownPath(saved.file);
-        if (this.isHtml && saved.sessionId) {
+        this.repoRoot = saved.repoRoot || null;
+        this.jailRoot = saved.jailRoot || null;
+        this.linkedMarkdownReturn = saved.linkedMarkdownReturn || null;
+        this.linkedMarkdownDisplayPath = saved.linkedMarkdownDisplayPath || "";
+        this.isHtml = !this.linkedMarkdownReturn && isHtmlOrSvg(saved.file);
+        this.isMarkdown = Boolean(this.linkedMarkdownReturn) || isMarkdownPath(saved.file);
+        if (saved.sessionId) {
           this.sessionId = saved.sessionId;
-          this.openedInBrowser = Boolean(saved.openedInBrowser);
+          this.openedInBrowser = Boolean(saved.openedInBrowser || this.browserSessionIds.has(saved.sessionId));
+          this.sessionHibernated = Boolean(saved.sessionHibernated);
           this.previewUrl = saved.previewUrl || null;
           this.framePath = saved.framePath || null;
           this.frameSeq = saved.frameSeq || 0;
           this.frameWidth = saved.frameWidth || 0;
           this.frameHeight = saved.frameHeight || 0;
           this.currentPath = saved.currentPath || saved.file;
+          this.currentPathFromDaemon = Boolean(saved.currentPathFromDaemon);
           this.pageTitle = saved.pageTitle || "";
           this.cursor = saved.cursor || "default";
           this.blockedExternal = saved.blockedExternal || 0;
@@ -1571,11 +1677,20 @@ export default class Files extends View {
           this.allowExternal = Boolean(saved.allowExternal);
           this.colorScheme = saved.colorScheme === "dark" ? "dark" : "light";
           this.zoomPercent = Number.isFinite(saved.zoomPercent) ? saved.zoomPercent : 100;
+          this.lastSentCssW = saved.lastSentCssW || 0;
+          this.lastSentCssH = saved.lastSentCssH || 0;
+          this.lastSentDpr = saved.lastSentDpr || 0;
           this.sessionPaused = true;
-          if (this.viewMode === "preview" && cx) {
+          if (this.linkedMarkdownReturn) {
+            const mdDisplay = this.linkedMarkdownDisplayPath || saved.file;
+            const mdFull = resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, mdDisplay, null);
+            if (mdFull && cx) this.loadRawTextAbsolute(mdFull, cx, mdDisplay);
+          } else if (this.isHtml && this.viewMode === "preview" && cx) {
             this.resumeHtmlSession(cx);
-          } else if (this.viewMode === "raw" && cx) {
-            this.loadRawText(saved.file, cx);
+          } else if (this.isHtml && this.viewMode === "raw" && cx) {
+            const rawTarget = saved.currentPath || saved.file;
+            const rawFull = resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, rawTarget, saved.file);
+            if (rawFull) this.loadRawTextAbsolute(rawFull, cx, rawTarget);
           }
         } else {
           this.show(saved.file, cx, true);
@@ -1709,6 +1824,7 @@ export default class Files extends View {
       this.detachActiveSession({ forcePause: keepPaused });
     }
     this.linkedMarkdownReturn = null;
+    this.linkedMarkdownDisplayPath = "";
     this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.rawLoading = false;
     this.file = path; this.fileError = null;
     this.isMarkdown = isMarkdownPath(path);
@@ -1717,6 +1833,7 @@ export default class Files extends View {
     if (!path || !cx) return;
     if (this.isHtml) {
       this.currentPath = path;
+      this.currentPathFromDaemon = false;
       if (this.viewMode === "preview") {
         this.openHtmlSession(cx);
       } else {
@@ -1730,14 +1847,18 @@ export default class Files extends View {
   reloadOpenFile(cx) {
     const path = this.file, context = this.context, root = this.root, on = this.on;
     if (!path || !cx) return;
-    const fullPath = this.isHtml
-      ? resolveFullFilePath(root, this.repoRoot, this.currentPath, path)
-      : `${root}/${path}`;
+    const isLinkedMd = Boolean(this.linkedMarkdownReturn && this.rawFilePath);
+    const fullPath = isLinkedMd
+      ? this.rawFilePath
+      : this.isHtml
+        ? resolveFullFilePath(root, this.jailRoot || this.repoRoot, this.currentPath, path)
+        : `${root}/${path}`;
+    const displayPath = isLinkedMd ? (this.linkedMarkdownDisplayPath || path) : (this.currentPath || path);
     cx.spawn(async cx2 => {
       try {
         const text = await readTextFile(fullPath, { on });
         if (this.file !== path || !this.current(context)) return;
-        if (this.applyFileText(this.currentPath || path, text)) cx2.notify();
+        if (this.applyFileText(displayPath, text)) cx2.notify();
       } catch {
         if (this.file === path && this.current(context) && !this.fileError) {
           this.code?.release(); this.code = null; this.rawText = null;
@@ -2370,11 +2491,11 @@ export default class Files extends View {
     const t = theme();
     const isWindow = this.role === "window";
     const narrow = isNarrowToolbar(this.panelWidth);
-    const breadcrumb = resolveDisplayBreadcrumb(
-      this.repoRoot || this.root,
-      this.linkedMarkdownReturn ? this.rawFilePath : (this.currentPath || this.file),
-      this.file
-    );
+    const effectiveRoot = this.jailRoot || this.repoRoot || this.root;
+    const displayRel = this.linkedMarkdownReturn
+      ? (this.linkedMarkdownDisplayPath || stripRootPrefix(effectiveRoot, this.rawFilePath) || this.rawFilePath)
+      : (this.currentPath || this.file);
+    const breadcrumb = resolveDisplayBreadcrumb(effectiveRoot, displayRel, this.file);
 
     const headerControls = [];
     if (this.isHtml || this.isMarkdown) {
@@ -2479,9 +2600,11 @@ export default class Files extends View {
       )
     );
     const showHtmlSubBar = Boolean(this.file && this.isHtml && this.viewMode === "preview");
-    const headerPath = this.file
-      ? (this.isHtml && this.currentPath ? this.currentPath : this.file)
-      : (this.root?.split(/[\\/]/).pop() ?? "");
+    const headerPath = this.linkedMarkdownReturn
+      ? (this.linkedMarkdownDisplayPath || stripRootPrefix(this.jailRoot || this.repoRoot || this.root, this.rawFilePath) || this.file)
+      : this.file
+        ? (this.isHtml && this.currentPath ? this.currentPath : this.file)
+        : (this.root?.split(/[\\/]/).pop() ?? "");
 
     return v_flex()
       .id("files")
