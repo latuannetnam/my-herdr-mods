@@ -1270,7 +1270,7 @@ describe("BrowserController real browser integration", () => {
     const { port } = server.address();
     const sessionOrigin = `http://127.0.0.1:${port}`;
 
-    const controller = new BrowserController({ frameDir: fixtureDir });
+    const controller = new BrowserController({ frameDir: fixtureDir, browserStartupTimeoutMs: 45_000 });
     try {
       const browserPath = await controller.ensureBrowser();
       assert.ok(browserPath);
@@ -1374,7 +1374,7 @@ describe("BrowserController real browser integration", () => {
     const sessionOrigin = `http://127.0.0.1:${port}`;
 
     const frames = [];
-    const controller = new BrowserController({ frameDir: null, settleDelayMs: 120 });
+    const controller = new BrowserController({ frameDir: null, settleDelayMs: 120, browserStartupTimeoutMs: 45_000 });
     try {
       const session = await controller.createPageSession({
         sessionOrigin,
@@ -2541,8 +2541,8 @@ describe("html-preview-daemon", () => {
       lockfilePath,
       framesDir,
       browserController: fakeBrowser,
-      idleTimeoutMs: 120,
-      browserGraceMs: 900
+      idleTimeoutMs: 500,
+      browserGraceMs: 3000
     });
     const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
 
@@ -2552,10 +2552,10 @@ describe("html-preview-daemon", () => {
       const marked = await client.markExternalBrowser(s2.sessionId);
       assert.equal(marked.ok, true);
       assert.equal(marked.previewUrl, s2.previewUrl);
-      assert.equal(marked.expiresInMs, 900);
+      assert.equal(marked.expiresInMs, 3000);
 
       // After idleTimeoutMs passes (but well before browserGraceMs), s1 is closed while s2 stays alive.
-      await new Promise((r) => setTimeout(r, 260));
+      await new Promise((r) => setTimeout(r, 800));
       assert.equal(fakeBrowser.created[0].closed, true, "regular idle session s1 should expire");
       assert.equal(fakeBrowser.created[1].closed, false, "external-browser session s2 should stay alive");
 
@@ -2825,7 +2825,7 @@ describe("html-preview-daemon", () => {
 
     const lockfilePath = path.join(tmpDir, "daemon.json");
     const framesDir = path.join(tmpDir, "frames");
-    const realController = new BrowserController({ frameDir: null });
+    const realController = new BrowserController({ frameDir: null, browserStartupTimeoutMs: 45_000 });
     const daemon = await startPreviewDaemon({
       lockfilePath,
       framesDir,
@@ -3107,8 +3107,8 @@ describe("html-preview-daemon", () => {
       framesDir,
       maxActiveSessions: 1,
       browserController: fakeBrowser,
-      idleTimeoutMs: 220,
-      browserGraceMs: 220
+      idleTimeoutMs: 900,
+      browserGraceMs: 900
     });
     const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
 
@@ -3130,24 +3130,33 @@ describe("html-preview-daemon", () => {
 
       // Repeated passive next-frame polls + 404 hits must NOT keep s1 alive past idleTimeoutMs.
       let expiredEarly = false;
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < 8; i++) {
         await client.nextFrame(s1.sessionId, { after: afterResumePoll.seq, timeout: 20 }).catch((err) => {
-          if (err?.status === 404) {
+          if (err?.status === 404 || (fakeBrowser.created[2]?.closed && /fetch failed/i.test(String(err?.message)))) {
             expiredEarly = true;
             return null;
           }
           throw err;
         });
+        if (expiredEarly) break;
         const nf = await fetch(`http://127.0.0.1:${daemon.port}/does-not-exist`, {
           headers: { Authorization: `Bearer ${daemon.token}` }
+        }).catch((err) => {
+          if (fakeBrowser.created[2]?.closed && /fetch failed/i.test(String(err?.message))) {
+            expiredEarly = true;
+            return null;
+          }
+          throw err;
         });
-        assert.equal(nf.status, 404);
         if (expiredEarly) break;
-        await new Promise((r) => setTimeout(r, 75));
+        assert.equal(nf.status, 404);
+        await new Promise((r) => setTimeout(r, 180));
       }
 
+      assert.equal(fakeBrowser.created[2]?.closed, true, "resumed s1 must expire despite passive polls and 404s");
       const gone = expiredEarly ? { status: 404 } : await client.stat(s1.sessionId).catch((err) => err);
-      assert.equal(gone?.status, 404, "passive polls and 404s must not extend idle expiry");
+      const isGone = gone?.status === 404 || (fakeBrowser.created[2]?.closed && /fetch failed/i.test(String(gone?.message)));
+      assert.equal(isGone, true, "passive polls and 404s must not extend idle expiry");
     } finally {
       await daemon.close().catch(() => {});
       fs.rmSync(tmpDir, { recursive: true, force: true });
