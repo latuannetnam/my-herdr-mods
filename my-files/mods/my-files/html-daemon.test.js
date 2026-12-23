@@ -726,6 +726,60 @@ describe("PageSession request policy & link interception", () => {
       true
     );
 
+    // Nested OOPIF iframe attached via child sessionId ("oopif-sess-1")
+    emit(
+      "Target.attachedToTarget",
+      {
+        sessionId: "oopif-sess-2",
+        waitingForDebugger: true,
+        targetInfo: {
+          targetId: "oopif-target-2",
+          type: "iframe",
+          url: "https://nested.example/frame"
+        }
+      },
+      "oopif-sess-1"
+    );
+    await new Promise((r) => setImmediate(r));
+    const nestedFetchIdx = calls.findIndex(
+      (c) => c.method === "Fetch.enable" && c.sessionId === "oopif-sess-2"
+    );
+    const nestedResumeIdx = calls.findIndex(
+      (c) =>
+        c.method === "Runtime.runIfWaitingForDebugger" &&
+        c.sessionId === "oopif-sess-2"
+    );
+    assert.ok(nestedFetchIdx >= 0, "Nested OOPIF must receive Fetch.enable");
+    assert.ok(
+      nestedResumeIdx > nestedFetchIdx,
+      "Nested OOPIF Fetch.enable must precede Runtime.runIfWaitingForDebugger"
+    );
+    assert.equal(session._childSessions.has("oopif-sess-2"), true);
+
+    // Detach nested OOPIF via parent child sessionId
+    emit("Target.detachedFromTarget", { sessionId: "oopif-sess-2" }, "oopif-sess-1");
+    assert.equal(session._childSessions.has("oopif-sess-2"), false);
+
+    // Re-attach nested OOPIF and verify detachment even if parent detaches first
+    emit(
+      "Target.attachedToTarget",
+      {
+        sessionId: "oopif-sess-3",
+        waitingForDebugger: true,
+        targetInfo: {
+          targetId: "oopif-target-3",
+          type: "iframe",
+          url: "https://nested.example/frame2"
+        }
+      },
+      "oopif-sess-1"
+    );
+    await new Promise((r) => setImmediate(r));
+    emit("Target.detachedFromTarget", { sessionId: "oopif-sess-1" }, "cdp-page");
+    emit("Target.detachedFromTarget", { sessionId: "oopif-sess-3" }, "oopif-sess-1");
+    assert.equal(session._childSessions.has("oopif-sess-1"), false);
+    assert.equal(session._childSessions.has("oopif-sess-3"), false);
+
     await session.close();
   });
 
@@ -832,6 +886,61 @@ describe("PageSession request policy & link interception", () => {
     assert.equal(session._paused, true);
     assert.equal(screencastOps[screencastOps.length - 1], "stop");
     assert.equal(frames.length, 0);
+  });
+
+  it("keeps screencast active across overlapping resume #1 -> pause -> resume #2", async () => {
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
+    const screencastOps = [];
+    const startResolvers = [];
+
+    const cdp = {
+      async send(method) {
+        if (method === "Page.startScreencast") {
+          screencastOps.push("start");
+          await new Promise((resolve) => {
+            startResolvers.push(resolve);
+          });
+          return {};
+        }
+        if (method === "Page.stopScreencast") {
+          screencastOps.push("stop");
+          return {};
+        }
+        if (method === "Page.captureScreenshot") {
+          return { data: fakePng };
+        }
+        return {};
+      },
+      on() {
+        return () => {};
+      }
+    };
+
+    const frames = [];
+    const session = new PageSession({
+      cdp,
+      cdpSessionId: "cdp-overlap",
+      appSessionId: "s-overlap",
+      targetId: "t-overlap",
+      browserContextId: "bc-overlap",
+      onFrame: (f) => frames.push(f)
+    });
+
+    const resume1 = session.resume();
+    await new Promise((r) => setImmediate(r));
+    await session.pause();
+    const resume2 = session.resume();
+    await new Promise((r) => setImmediate(r));
+
+    // Resolve resume #2 first, then stale resume #1
+    startResolvers[1]();
+    await resume2;
+    startResolvers[0]();
+    await resume1;
+
+    assert.equal(session._paused, false);
+    assert.equal(screencastOps[screencastOps.length - 1], "start");
+    assert.equal(frames.length, 1);
   });
 });
 

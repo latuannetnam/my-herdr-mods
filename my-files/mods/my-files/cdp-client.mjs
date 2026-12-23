@@ -938,14 +938,16 @@ export class PageSession {
       }),
       this._cdp.on("Target.attachedToTarget", (params, sid) => {
         const openerId = params?.targetInfo?.openerId;
-        const isPageChild = sid === this._cdpSessionId;
+        const isPageChild = sid === this._cdpSessionId || this._childSessions.has(sid);
         const isPopupForPage =
           sid === undefined && Boolean(this._targetId) && openerId === this._targetId;
         if (!isPageChild && !isPopupForPage) return;
         this._handleAttachedToTarget(params).catch(() => {});
       }),
       this._cdp.on("Target.detachedFromTarget", (params, sid) => {
-        if (sid !== this._cdpSessionId && sid !== undefined) return;
+        if (sid !== this._cdpSessionId && sid !== undefined && !this._childSessions.has(sid)) {
+          if (!params?.sessionId || !this._childSessions.has(params.sessionId)) return;
+        }
         if (params?.sessionId) {
           this._childSessions.delete(params.sessionId);
         }
@@ -1647,8 +1649,11 @@ export class PageSession {
     const epoch = ++this._stateEpoch;
     this._paused = false;
     await this._startScreencast();
-    if (this._closed || this._paused || epoch !== this._stateEpoch) {
+    if (this._closed || this._paused) {
       await this._stopScreencast();
+      return;
+    }
+    if (epoch !== this._stateEpoch) {
       return;
     }
     await this.captureLosslessPng(epoch).catch(() => {});
