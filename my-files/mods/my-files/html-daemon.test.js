@@ -1360,7 +1360,18 @@ describe("BrowserController real browser integration", () => {
   <output id="out">10</output>
   <script>
     const el = document.getElementById("price");
-    el.oninput = () => { document.getElementById("out").textContent = el.value; };
+    window.__ev = { down: 0, move: 0, up: 0, input: 0, lastMoveX: null, lastMoveBtn: null };
+    document.addEventListener("mousedown", () => { window.__ev.down += 1; }, true);
+    document.addEventListener("mousemove", (e) => {
+      window.__ev.move += 1;
+      window.__ev.lastMoveX = e.clientX;
+      window.__ev.lastMoveBtn = e.buttons;
+    }, true);
+    document.addEventListener("mouseup", () => { window.__ev.up += 1; }, true);
+    el.oninput = () => {
+      window.__ev.input += 1;
+      document.getElementById("out").textContent = el.value;
+    };
   </script>
 </body>
 </html>`;
@@ -1378,9 +1389,9 @@ describe("BrowserController real browser integration", () => {
     try {
       const session = await controller.createPageSession({
         sessionOrigin,
-        width: 420,
-        height: 160,
-        dpr: 2,
+        width: 800,
+        height: 600,
+        dpr: 1,
         allowExternal: false,
         colorScheme: "light",
         zoomPercent: 100,
@@ -1415,14 +1426,19 @@ describe("BrowserController real browser integration", () => {
       // Wait for settle capture + post-lossless echo window.
       await new Promise((r) => setTimeout(r, 420));
 
-      const finalVal = await session._eval(`document.getElementById("price").value`);
-      const outVal = await session._eval(`document.getElementById("out").textContent`);
+      const diag = await session._eval(`({
+        finalVal: document.getElementById("price").value,
+        outVal: document.getElementById("out").textContent,
+        dpr: window.devicePixelRatio,
+        ua: navigator.userAgent,
+        ev: window.__ev
+      })`);
       assert.equal(
-        finalVal,
+        diag.finalVal,
         "8",
-        `range slider must land on exact value 8 (rect=${JSON.stringify(rect)}, hitId=${hitId}, startX=${startX}, targetX=${targetX}, y=${y})`
+        `range slider must land on exact value 8 (rect=${JSON.stringify(rect)}, hitId=${hitId}, startX=${startX}, targetX=${targetX}, y=${y}, dpr=${diag.dpr}, ev=${JSON.stringify(diag.ev)}, ua=${diag.ua})`
       );
-      assert.equal(outVal, "8");
+      assert.equal(diag.outVal, "8");
       assert.ok(frames.length >= 1);
       assert.equal(
         frames[frames.length - 1].quality,
