@@ -9,8 +9,14 @@ import {
   buildOfflineCsp,
   parseImageDimensions,
   selectMediaCacheToDelete,
-  isSvgPath
+  isSvgPath,
+  isMermaidPath,
+  isMarkdownPath
 } from "./helpers.js";
+import {
+  wrapMarkdownMermaidDocument,
+  wrapStandaloneMermaidDocument
+} from "./markdown-mermaid.mjs";
 
 const DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_ASSET_BYTES = 16 * 1024 * 1024;
@@ -476,6 +482,8 @@ export class SessionAssetServer {
     on = null,
     wslDistro = null,
     allowExternal = false,
+    mermaidBundleLoader = null,
+    renderMarkdownDocs = false,
     hcExecImpl = null,
     maxCacheBytes = DEFAULT_MAX_CACHE_BYTES,
     maxAssetBytes = DEFAULT_MAX_ASSET_BYTES,
@@ -486,6 +494,8 @@ export class SessionAssetServer {
     this._isWsl = Boolean(this._wslDistro && typeof root === "string" && root.startsWith("/"));
     this._root = !this._on && !this._isWsl && typeof root === "string" ? path.resolve(root) : String(root || "");
     this._allowExternal = Boolean(allowExternal);
+    this._mermaidBundleLoader = mermaidBundleLoader || null;
+    this._renderMarkdownDocs = Boolean(renderMarkdownDocs);
     this._hcExecImpl = hcExecImpl || defaultExecImpl;
     this._maxCacheBytes = maxCacheBytes;
     this._maxAssetBytes = maxAssetBytes;
@@ -798,19 +808,74 @@ export class SessionAssetServer {
     const rawQuery = qIdx === -1 ? "" : rawUrl.slice(qIdx + 1, hIdx === -1 ? rawUrl.length : hIdx);
     const searchParams = new URLSearchParams(rawQuery);
 
+    if (rawPath === "/_herdr/mermaid.min.js") {
+      const sendUnavailable = (message, code = "MERMAID_UNAVAILABLE") => {
+        const errBody = Buffer.from(JSON.stringify({ error: message, code }), "utf8");
+        res.writeHead(503, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": errBody.length,
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store"
+        });
+        res.end(req.method === "HEAD" ? undefined : errBody);
+      };
+      if (!this._mermaidBundleLoader) {
+        sendUnavailable("Mermaid bundle loader is unavailable");
+        return;
+      }
+      let loaded;
+      try {
+        loaded = await this._mermaidBundleLoader.ensureBundle();
+      } catch (err) {
+        sendUnavailable(String(err?.message || err), err?.code || "MERMAID_UNAVAILABLE");
+        return;
+      }
+      const bundleBuf = loaded?.buffer;
+      if (!Buffer.isBuffer(bundleBuf) || bundleBuf.length === 0) {
+        sendUnavailable("Mermaid bundle is empty or invalid");
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/javascript; charset=utf-8",
+        "Content-Length": bundleBuf.length,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=3600"
+      });
+      res.end(req.method === "HEAD" ? undefined : bundleBuf);
+      return;
+    }
+
     const cleanRel = this._validateRelPath(rawPath);
     const asset = await this._readValidatedAsset(cleanRel);
 
     let body = asset.body;
     let contentType = asset.mime;
     const secFetchDest = String(req.headers["sec-fetch-dest"] || "").toLowerCase();
-    const wantsRawSvg =
+    const wantsRaw =
       searchParams.get("raw") === "1" ||
       (secFetchDest !== "" && secFetchDest !== "document" && secFetchDest !== "iframe");
-    if (isSvgPath(cleanRel) && !wantsRawSvg) {
+    if (isSvgPath(cleanRel) && !wantsRaw) {
       const wrapped = wrapSvgDocument(
         body.toString("utf8"),
         path.posix.basename(cleanRel)
+      );
+      body = Buffer.from(wrapped, "utf8");
+      contentType = "text/html; charset=utf-8";
+    } else if (isMermaidPath(cleanRel) && !wantsRaw) {
+      const wrapped = wrapStandaloneMermaidDocument(
+        body.toString("utf8"),
+        { title: path.posix.basename(cleanRel) }
+      );
+      body = Buffer.from(wrapped, "utf8");
+      contentType = "text/html; charset=utf-8";
+    } else if (
+      isMarkdownPath(cleanRel) &&
+      !wantsRaw &&
+      (this._renderMarkdownDocs || searchParams.get("render") === "mermaid")
+    ) {
+      const wrapped = wrapMarkdownMermaidDocument(
+        body.toString("utf8"),
+        { title: path.posix.basename(cleanRel) }
       );
       body = Buffer.from(wrapped, "utf8");
       contentType = "text/html; charset=utf-8";

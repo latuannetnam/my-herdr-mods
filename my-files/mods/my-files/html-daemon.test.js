@@ -1187,6 +1187,189 @@ describe("PageSession request policy & link interception", () => {
     assert.equal(screencastOps[screencastOps.length - 1], "start");
     assert.equal(frames.length, 1);
   });
+
+  it("allows same-origin markdown navigation when renderMarkdownDocs is true", async () => {
+    const cdp = makeMockCdp();
+    const mdLinks = [];
+    const session = new PageSession({
+      cdp,
+      cdpSessionId: "cdp-md-render",
+      appSessionId: "s-md",
+      targetId: "t-md",
+      browserContextId: "bc-md",
+      sessionOrigin: "http://127.0.0.1:45678",
+      allowExternal: false,
+      renderMarkdownDocs: true,
+      onMarkdownLink: (relPath) => mdLinks.push(relPath)
+    });
+    session._mainFrameId = "main-frame";
+
+    await session.handleFetchPaused({
+      requestId: "doc-md-inline",
+      request: { url: "http://127.0.0.1:45678/docs/guide.md" },
+      resourceType: "Document",
+      frameId: "main-frame"
+    });
+    session._handleLinkUrl("http://127.0.0.1:45678/docs/other.mdx");
+
+    assert.deepEqual(mdLinks, []);
+    assert.equal(
+      cdp.calls.some(
+        (c) =>
+          c.method === "Fetch.continueRequest" &&
+          c.params.requestId === "doc-md-inline"
+      ),
+      true
+    );
+    assert.equal(
+      cdp.calls.some(
+        (c) =>
+          c.method === "Fetch.failRequest" &&
+          c.params.requestId === "doc-md-inline"
+      ),
+      false
+    );
+  });
+
+  it("waits for window.__herdrMermaidReady before captureLosslessPng in navigate, reload, and historyMove", async () => {
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
+    const events = [];
+    let readySequence = [];
+    let readyIdx = 0;
+
+    const cdp = {
+      async send(method, params) {
+        if (method === "Page.navigate" || method === "Page.reload" || method === "Page.navigateToHistoryEntry") {
+          events.push(method);
+          setImmediate(() => session._resolveLoadWaiters());
+          return method === "Page.navigate" ? { frameId: "main-frame" } : {};
+        }
+        if (method === "Page.getNavigationHistory") {
+          return {
+            currentIndex: 1,
+            entries: [
+              { id: 1, url: "http://127.0.0.1:45678/a.md" },
+              { id: 2, url: "http://127.0.0.1:45678/b.md" }
+            ]
+          };
+        }
+        if (method === "Runtime.evaluate") {
+          if (params.expression.includes("__herdrMermaidReady")) {
+            const val = readyIdx < readySequence.length ? readySequence[readyIdx++] : true;
+            events.push(`ready:${String(val)}`);
+            return { result: { value: val } };
+          }
+          if (params.expression === "document.title") {
+            return { result: { value: "Mermaid Doc" } };
+          }
+        }
+        if (method === "Page.captureScreenshot") {
+          events.push("capture");
+          return { data: fakePng };
+        }
+        return {};
+      },
+      on() {
+        return () => {};
+      }
+    };
+
+    const session = new PageSession({
+      cdp,
+      cdpSessionId: "cdp-mm-ready",
+      appSessionId: "s-mm-ready",
+      targetId: "t-mm-ready",
+      browserContextId: "bc-mm-ready",
+      sessionOrigin: "http://127.0.0.1:45678",
+      renderMarkdownDocs: true
+    });
+
+    // navigate: false, false, true before capture
+    events.length = 0;
+    readySequence = [false, false, true];
+    readyIdx = 0;
+    await session.navigate("http://127.0.0.1:45678/b.md");
+    assert.deepEqual(events, ["Page.navigate", "ready:false", "ready:false", "ready:true", "capture"]);
+
+    // navigate with non-Mermaid page (null): zero polling loop
+    events.length = 0;
+    readySequence = [null];
+    readyIdx = 0;
+    await session.navigate("http://127.0.0.1:45678/plain.html");
+    assert.deepEqual(events, ["Page.navigate", "ready:null", "capture"]);
+
+    // reload: waits until true before capture
+    events.length = 0;
+    readySequence = [false, true];
+    readyIdx = 0;
+    await session.reload();
+    assert.deepEqual(events, ["Page.reload", "ready:false", "ready:true", "capture"]);
+
+    // historyMove: waits until true before capture
+    events.length = 0;
+    readySequence = [false, true];
+    readyIdx = 0;
+    await session.historyMove("back");
+    assert.deepEqual(events, ["Page.navigateToHistoryEntry", "ready:false", "ready:true", "capture"]);
+
+    // Aborts immediately when paused during wait
+    events.length = 0;
+    readySequence = [false, false, false, false];
+    readyIdx = 0;
+    const waitPromise = session._waitForMermaidReady(2000);
+    await session.pause();
+    await waitPromise;
+    assert.equal(readyIdx <= 2, true, "wait must abort promptly once paused");
+  });
+
+  it("handles two-stage Escape via window.__herdrCloseFocusModal() in dispatchKey", async () => {
+    const calls = [];
+    let modalOpen = true;
+    const cdp = {
+      async send(method, params) {
+        calls.push({ method, params });
+        if (method === "Runtime.evaluate" && params.expression.includes("__herdrCloseFocusModal")) {
+          if (modalOpen) {
+            modalOpen = false;
+            return { result: { value: true } };
+          }
+          return { result: { value: false } };
+        }
+        return {};
+      },
+      on() {
+        return () => {};
+      }
+    };
+
+    const session = new PageSession({
+      cdp,
+      cdpSessionId: "cdp-esc",
+      appSessionId: "s-esc",
+      targetId: "t-esc",
+      browserContextId: "bc-esc",
+      settleDelayMs: 500
+    });
+
+    try {
+      const first = await session.dispatchKey({ type: "down", key: "Escape", code: "Escape" });
+      assert.deepEqual(first, { consumed: true });
+      assert.equal(
+        calls.some((c) => c.method === "Input.dispatchKeyEvent"),
+        false,
+        "consumed Escape must not send CDP Input.dispatchKeyEvent"
+      );
+
+      const second = await session.dispatchKey({ type: "down", key: "Escape", code: "Escape" });
+      assert.deepEqual(second, { consumed: false });
+      const keyEvent = calls.find((c) => c.method === "Input.dispatchKeyEvent");
+      assert.ok(keyEvent, "unconsumed Escape must send CDP Input.dispatchKeyEvent");
+      assert.equal(keyEvent.params.key, "Escape");
+      assert.equal(keyEvent.params.windowsVirtualKeyCode, 27);
+    } finally {
+      await session.close();
+    }
+  });
 });
 
 describe("BrowserController lifecycle cleanup", () => {
@@ -1641,6 +1824,125 @@ describe("SessionAssetServer (local jail & CSP)", () => {
       assert.equal(escaped.includes("<title><img"), false);
     } finally {
       await server.close();
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("serves /_herdr/mermaid.min.js before path validation and wraps .mmd/.md under offline CSP", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-asset-mermaid-"));
+    const docsDir = path.join(rootDir, "docs");
+    fs.mkdirSync(docsDir, { recursive: true });
+    const mmdSource = "flowchart LR\n  A --> B\n";
+    const mdSource = "# Diagram Doc\n\n![Logo](logo.png)\n\n```mermaid\nflowchart TD\n  X --> Y\n```\n";
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    fs.writeFileSync(path.join(docsDir, "chart.mmd"), mmdSource, "utf8");
+    fs.writeFileSync(path.join(docsDir, "chart.mermaid"), mmdSource, "utf8");
+    fs.writeFileSync(path.join(docsDir, "guide.md"), mdSource, "utf8");
+    fs.writeFileSync(path.join(docsDir, "logo.png"), pngBytes);
+
+    const bundleBytes = Buffer.from("/* offline mermaid stub */ window.__mmStub = true;\n", "utf8");
+    const loader = {
+      async ensureBundle() {
+        return { buffer: bundleBytes, source: "env", path: "/virtual/mermaid.min.js" };
+      },
+      getCachedBuffer() {
+        return bundleBytes;
+      }
+    };
+
+    const serverPlain = new SessionAssetServer({
+      root: rootDir,
+      allowExternal: false,
+      mermaidBundleLoader: loader,
+      renderMarkdownDocs: false
+    });
+    const serverMd = new SessionAssetServer({
+      root: rootDir,
+      allowExternal: false,
+      mermaidBundleLoader: loader,
+      renderMarkdownDocs: true
+    });
+    const serverUnavailable = new SessionAssetServer({
+      root: rootDir,
+      allowExternal: false,
+      mermaidBundleLoader: {
+        async ensureBundle() {
+          const err = new Error("offline bundle missing");
+          err.code = "MERMAID_UNAVAILABLE";
+          throw err;
+        },
+        getCachedBuffer() {
+          return null;
+        }
+      }
+    });
+
+    try {
+      const { port: plainPort, origin: plainOrigin } = await serverPlain.start();
+      const { port: mdPort, origin: mdOrigin } = await serverMd.start();
+      const { port: badPort } = await serverUnavailable.start();
+
+      // Virtual bundle route works before path validation
+      const jsRes = await sendRawHttpGet(plainPort, "/_herdr/mermaid.min.js");
+      assert.equal(jsRes.status, 200);
+      assert.equal(String(jsRes.headers["content-type"]), "text/javascript; charset=utf-8");
+      assert.equal(String(jsRes.headers["cache-control"]), "private, max-age=3600");
+      assert.deepEqual(jsRes.body, bundleBytes);
+
+      const unavailRes = await sendRawHttpGet(badPort, "/_herdr/mermaid.min.js");
+      assert.equal(unavailRes.status, 503);
+      assert.match(unavailRes.body.toString("utf8"), /MERMAID_UNAVAILABLE/);
+
+      // .mmd / .mermaid wrap on document fetch under offline CSP; ?raw=1 and non-document stay raw
+      for (const name of ["chart.mmd", "chart.mermaid"]) {
+        const wrapped = await sendRawHttpGet(plainPort, `/docs/${name}`);
+        assert.equal(wrapped.status, 200);
+        assert.match(String(wrapped.headers["content-type"]), /^text\/html/);
+        assert.ok(String(wrapped.headers["content-security-policy"] || "").includes(plainOrigin));
+        const html = wrapped.body.toString("utf8");
+        assert.ok(html.includes("herdr-standalone"));
+        assert.ok(html.includes("/_herdr/mermaid.min.js"));
+        assert.ok(html.includes("flowchart LR"));
+
+        const raw = await sendRawHttpGet(plainPort, `/docs/${name}?raw=1`);
+        assert.equal(raw.status, 200);
+        assert.equal(raw.body.toString("utf8"), mmdSource);
+
+        const sub = await sendRawHttpGet(plainPort, `/docs/${name}`, { "Sec-Fetch-Dest": "empty" });
+        assert.equal(sub.status, 200);
+        assert.equal(sub.body.toString("utf8"), mmdSource);
+      }
+
+      // .md stays raw unless renderMarkdownDocs:true or ?render=mermaid
+      const plainMd = await sendRawHttpGet(plainPort, "/docs/guide.md");
+      assert.equal(plainMd.status, 200);
+      assert.equal(plainMd.body.toString("utf8"), mdSource);
+
+      const queryMd = await sendRawHttpGet(plainPort, "/docs/guide.md?render=mermaid");
+      assert.equal(queryMd.status, 200);
+      assert.match(String(queryMd.headers["content-type"]), /^text\/html/);
+      assert.ok(String(queryMd.headers["content-security-policy"] || "").includes(plainOrigin));
+      assert.ok(queryMd.body.toString("utf8").includes("herdr-mermaid-card"));
+
+      const wrappedMd = await sendRawHttpGet(mdPort, "/docs/guide.md");
+      assert.equal(wrappedMd.status, 200);
+      assert.match(String(wrappedMd.headers["content-type"]), /^text\/html/);
+      assert.ok(String(wrappedMd.headers["content-security-policy"] || "").includes(mdOrigin));
+      assert.ok(wrappedMd.body.toString("utf8").includes('<img src="logo.png" alt="Logo">'));
+
+      const rawMd = await sendRawHttpGet(mdPort, "/docs/guide.md?raw=1");
+      assert.equal(rawMd.status, 200);
+      assert.equal(rawMd.body.toString("utf8"), mdSource);
+
+      // Relative sibling image inside Markdown is still served through the jailed asset route
+      const imgRes = await sendRawHttpGet(mdPort, "/docs/logo.png");
+      assert.equal(imgRes.status, 200);
+      assert.equal(String(imgRes.headers["content-type"]), "image/png");
+      assert.deepEqual(imgRes.body, pngBytes);
+    } finally {
+      await serverPlain.close();
+      await serverMd.close();
+      await serverUnavailable.close();
       fs.rmSync(rootDir, { recursive: true, force: true });
     }
   });
@@ -2695,7 +2997,7 @@ describe("html-preview-daemon", () => {
       assert.equal(mouseRes.cursor, "pointer");
 
       assert.deepEqual(await client.wheel(id, { x: 10, y: 20, deltaX: 0, deltaY: 120, modifiers: 0 }), { ok: true });
-      assert.deepEqual(await client.key(id, { type: "down", key: "a", code: "KeyA", text: "a", modifiers: 0 }), { ok: true });
+      assert.deepEqual(await client.key(id, { type: "down", key: "a", code: "KeyA", text: "a", modifiers: 0 }), { ok: true, consumed: false });
       assert.deepEqual(await client.copy(id), { ok: true, text: "selected sample" });
 
       const zoomed = await client.zoom(id, 125);
@@ -3296,6 +3598,318 @@ describe("html-preview-daemon", () => {
       ]);
     } finally {
       unblockFirst?.();
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns 503 MERMAID_UNAVAILABLE when opening .mmd or .md with invalid HERDR_MERMAID_JS", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-mm-503-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "diagram.mmd"), "flowchart LR\n  A --> B\n");
+    fs.writeFileSync(path.join(rootDir, "doc.md"), "# Doc\n");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const fakeBrowser = createFakeBrowserController();
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: fakeBrowser,
+      env: { ...process.env, HERDR_MERMAID_JS: path.join(tmpDir, "missing-mermaid.js") },
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      for (const rel of ["diagram.mmd", "doc.md"]) {
+        await assert.rejects(
+          () => client.openSession({ root: rootDir, path: rel, width: 320, height: 240, dpr: 1 }),
+          (err) => err?.status === 503 && err?.code === "MERMAID_UNAVAILABLE"
+        );
+      }
+      assert.equal(fakeBrowser.created.length, 0, "failed Mermaid opens must not create browser sessions");
+    } finally {
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves vendor/mermaid-13.0.0.min.js across daemon.close() while deleting session frames", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-vendor-keep-"));
+    const framesDir = path.join(tmpDir, "frames");
+    const vendorFile = resolveMermaidBundlePath(framesDir);
+    fs.mkdirSync(path.dirname(vendorFile), { recursive: true });
+    fs.writeFileSync(vendorFile, "/* cached vendor bundle */");
+    fs.writeFileSync(path.join(framesDir, "s1-f1.png"), "fake-png");
+    fs.writeFileSync(path.join(framesDir, "stray.tmp"), "temp");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const fakeBrowser = createFakeBrowserController();
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: fakeBrowser,
+      idleTimeoutMs: 60_000
+    });
+
+    try {
+      await daemon.close();
+      assert.equal(fs.existsSync(path.join(framesDir, "s1-f1.png")), false);
+      assert.equal(fs.existsSync(path.join(framesDir, "stray.tmp")), false);
+      assert.equal(fs.existsSync(vendorFile), true);
+      assert.equal(fs.readFileSync(vendorFile, "utf8"), "/* cached vendor bundle */");
+    } finally {
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns consumed from POST /session/:id/key and preserves renderMarkdownDocs across reload, navigate, and hibernation", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-mm-key-md-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "one.md"), "# One\n\n[Two](two.md)\n");
+    fs.writeFileSync(path.join(rootDir, "two.md"), "# Two\n");
+    fs.writeFileSync(path.join(rootDir, "other.html"), "<h1>Other</h1>");
+    const stubPath = path.join(tmpDir, "mermaid-stub.js");
+    fs.writeFileSync(stubPath, "/* stub */");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const baseFake = createFakeBrowserController();
+    const createdOpts = [];
+    const customBrowser = {
+      created: baseFake.created,
+      closed: baseFake.closed,
+      async createPageSession(opts) {
+        createdOpts.push(opts);
+        const page = await baseFake.createPageSession(opts);
+        let modalOpen = true;
+        page.dispatchKey = async (body) => {
+          if (body.type === "down" && body.key === "Escape" && modalOpen) {
+            modalOpen = false;
+            return { consumed: true };
+          }
+          return { consumed: false };
+        };
+        return page;
+      },
+      closeAll: () => baseFake.closeAll()
+    };
+
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      maxActiveSessions: 1,
+      browserController: customBrowser,
+      env: { ...process.env, HERDR_MERMAID_JS: stubPath },
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const opened = await client.openSession({ root: rootDir, path: "one.md", width: 400, height: 300, dpr: 1 });
+      const id = opened.sessionId;
+      assert.equal(createdOpts[0].renderMarkdownDocs, true);
+
+      assert.deepEqual(
+        await client.key(id, { type: "down", key: "Escape", code: "Escape", text: "", modifiers: 0 }),
+        { ok: true, consumed: true }
+      );
+      assert.deepEqual(
+        await client.key(id, { type: "down", key: "Escape", code: "Escape", text: "", modifiers: 0 }),
+        { ok: true, consumed: false }
+      );
+
+      const navMd = await client.navigate(id, { action: "path", path: "two.md" });
+      assert.equal(navMd.markdownPath, undefined);
+      assert.equal(navMd.currentPath, "two.md");
+
+      await client.reload(id);
+      assert.equal(createdOpts[0].renderMarkdownDocs, true);
+
+      // Opening a second session hibernates s1; resuming must preserve renderMarkdownDocs: true
+      await client.openSession({ root: rootDir, path: "other.html", width: 400, height: 300, dpr: 1 });
+      assert.equal(createdOpts[1].renderMarkdownDocs, false);
+      await client.resume(id);
+      assert.equal(createdOpts[2].renderMarkdownDocs, true);
+    } finally {
+      await daemon.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders Mermaid markdown E2E with offline stub, zoom controls, Focus Modal Escape, and dark theme re-render", async (t) => {
+    const browserPath = findBrowserBinary();
+    if (!browserPath) {
+      t.skip("No local Chromium browser binary available");
+      return;
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-mm-e2e-"));
+    const rootDir = path.join(tmpDir, "site");
+    fs.mkdirSync(rootDir, { recursive: true });
+
+    const stubPath = path.join(tmpDir, "mermaid-stub.js");
+    const stubJs = `(function () {
+  var currentTheme = "default";
+  window.__mermaidThemes = [];
+  window.__mermaidRenderCount = 0;
+  window.mermaid = {
+    initialize: function (cfg) {
+      currentTheme = (cfg && cfg.theme) || "default";
+      window.__mermaidThemes.push(currentTheme);
+    },
+    render: async function (id, src) {
+      window.__mermaidRenderCount += 1;
+      if (/INVALID_SYNTAX/i.test(String(src || ""))) {
+        throw new Error("Simulated parse error");
+      }
+      var fill = currentTheme === "dark" ? "#1f6feb" : "#0969da";
+      var svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" id="' + String(id) +
+        '" data-theme="' + currentTheme +
+        '" viewBox="0 0 240 120" width="240" height="120">' +
+        '<rect x="10" y="10" width="220" height="100" rx="8" fill="' + fill + '"/>' +
+        '<text x="120" y="65" text-anchor="middle" fill="#ffffff">OK</text>' +
+        "</svg>";
+      return { svg: svg };
+    }
+  };
+})();\n`;
+    fs.writeFileSync(stubPath, stubJs, "utf8");
+
+    const mdFixture = [
+      "# Mermaid E2E",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  A --> B",
+      "```",
+      "",
+      "```mermaid",
+      "INVALID_SYNTAX",
+      "```",
+      ""
+    ].join("\n");
+    fs.writeFileSync(path.join(rootDir, "sample.md"), mdFixture, "utf8");
+
+    const lockfilePath = path.join(tmpDir, "daemon.json");
+    const framesDir = path.join(tmpDir, "frames");
+    const realController = new BrowserController({ frameDir: null, browserStartupTimeoutMs: 45_000 });
+    const daemon = await startPreviewDaemon({
+      lockfilePath,
+      framesDir,
+      browserController: realController,
+      env: { ...process.env, HERDR_MERMAID_JS: stubPath },
+      idleTimeoutMs: 60_000
+    });
+    const client = createHtmlPreviewClient({ port: daemon.port, token: daemon.token });
+
+    try {
+      const opened = await client.openSession({
+        root: rootDir,
+        path: "sample.md",
+        width: 800,
+        height: 600,
+        dpr: 1,
+        allowExternal: false
+      });
+      const id = opened.sessionId;
+      const page = [...realController._sessions][0];
+      await page._send("Page.bringToFront");
+
+      const evalAsync = async (expression) => {
+        const res = await page._send("Runtime.evaluate", {
+          expression,
+          returnByValue: true,
+          awaitPromise: true
+        });
+        return res?.result?.value;
+      };
+      const waitTwoRaf = () =>
+        evalAsync("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
+
+      await waitTwoRaf();
+      assert.equal(await page._eval("window.__herdrMermaidReady"), true);
+      assert.equal(
+        await page._eval('Boolean(document.querySelector(\'[data-mermaid-index="0"] svg\'))'),
+        true
+      );
+      assert.equal(
+        await page._eval('Boolean(document.querySelector(\'[data-mermaid-index="1"] .herdr-mermaid-error\'))'),
+        true
+      );
+
+      const clickSelector = async (sel) => {
+        await page._eval(
+          `document.querySelector(${JSON.stringify(sel)}).scrollIntoView({ block: "center" })`
+        );
+        await waitTwoRaf();
+        const r = await page._eval(
+          `(() => { const rect = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: rect.left, y: rect.top, w: rect.width, h: rect.height }; })()`
+        );
+        const cx = Math.round(r.x + r.w / 2);
+        const cy = Math.round(r.y + r.h / 2);
+        await client.mouse(id, { type: "down", button: "left", buttons: 1, x: cx, y: cy, clickCount: 1, modifiers: 0 });
+        await client.mouse(id, { type: "up", button: "left", buttons: 0, x: cx, y: cy, clickCount: 1, modifiers: 0 });
+        await waitTwoRaf();
+      };
+
+      // Zoom +, −, 100% update transform scale
+      await clickSelector('[data-mermaid-index="0"] [data-action="zoom-in"]');
+      assert.match(
+        String(await page._eval('document.querySelector(\'[data-mermaid-index="0"] .herdr-mermaid-stage\').style.transform')),
+        /scale\(1\.25\)/
+      );
+      await clickSelector('[data-mermaid-index="0"] [data-action="zoom-out"]');
+      assert.match(
+        String(await page._eval('document.querySelector(\'[data-mermaid-index="0"] .herdr-mermaid-stage\').style.transform')),
+        /scale\(1\)/
+      );
+      await clickSelector('[data-mermaid-index="0"] [data-action="zoom-out"]');
+      assert.match(
+        String(await page._eval('document.querySelector(\'[data-mermaid-index="0"] .herdr-mermaid-stage\').style.transform')),
+        /scale\(0\.9\)/
+      );
+      await clickSelector('[data-mermaid-index="0"] [data-action="zoom-reset"]');
+      assert.match(
+        String(await page._eval('document.querySelector(\'[data-mermaid-index="0"] .herdr-mermaid-stage\').style.transform')),
+        /scale\(1\)/
+      );
+
+      // Focus Modal opens via ⤢ and closes via two-stage Escape
+      await clickSelector('[data-mermaid-index="0"] [data-action="focus-open"]');
+      assert.equal(await page._eval("window.__herdrFocusModalOpen"), true);
+      assert.equal(await page._eval('document.getElementById("herdr-focus-modal").hidden'), false);
+
+      const esc1 = await client.key(id, { type: "down", key: "Escape", code: "Escape", text: "", modifiers: 0 });
+      assert.deepEqual(esc1, { ok: true, consumed: true });
+      assert.equal(await page._eval("window.__herdrFocusModalOpen"), false);
+      assert.equal(await page._eval('document.getElementById("herdr-focus-modal").hidden'), true);
+
+      const esc2 = await client.key(id, { type: "down", key: "Escape", code: "Escape", text: "", modifiers: 0 });
+      assert.deepEqual(esc2, { ok: true, consumed: false });
+
+      // Dark scheme switch triggers re-render with dark theme
+      const prevRenderCount = await page._eval("window.__mermaidRenderCount");
+      await client.theme(id, "dark");
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        const done = await page._eval(
+          'window.__herdrMermaidReady === true && Array.isArray(window.__mermaidThemes) && window.__mermaidThemes.includes("dark")'
+        );
+        if (done) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(await page._eval("window.__mermaidRenderCount > " + prevRenderCount), true);
+      assert.equal(
+        await page._eval('document.querySelector(\'[data-mermaid-index="0"] svg\').getAttribute("data-theme")'),
+        "dark"
+      );
+    } finally {
       await daemon.close().catch(() => {});
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

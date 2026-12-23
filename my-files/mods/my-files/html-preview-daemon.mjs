@@ -16,8 +16,10 @@ import {
   clampZoom,
   HTML_ZOOM_STEPS,
   normalizeAssetPath,
-  isMarkdownPath
+  isMarkdownPath,
+  isMermaidPath
 } from "./helpers.js";
+import { createMermaidBundleLoader } from "./mermaid-bundle.mjs";
 
 export const DAEMON_VERSION = "1.0.0";
 const DEFAULT_CACHE_REL_PREFIX = "data/my-files-preview";
@@ -225,6 +227,7 @@ export async function startPreviewDaemon({
   maxActiveSessions = DEFAULT_MAX_ACTIVE_SESSIONS,
   frameKeepCount = 16,
   browserController: customBrowserController,
+  mermaidBundleLoader: customMermaidBundleLoader = null,
   hcExecImpl = null,
   env = process.env,
   platform = process.platform,
@@ -239,6 +242,11 @@ export async function startPreviewDaemon({
     ? cacheRelPrefix.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
     : "";
   const effectiveMaxSessions = Math.max(1, Math.floor(Number(maxActiveSessions) || DEFAULT_MAX_ACTIVE_SESSIONS));
+
+  const mermaidBundleLoader = customMermaidBundleLoader ?? createMermaidBundleLoader({
+    framesDir: resolvedFramesDir,
+    env
+  });
 
   const browserController = customBrowserController || new BrowserController({
     frameDir: null,
@@ -499,6 +507,7 @@ export async function startPreviewDaemon({
       height: session.height,
       dpr: session.dpr,
       allowExternal: session.allowExternal,
+      renderMarkdownDocs: session.renderMarkdownDocs,
       colorScheme: session.colorScheme,
       zoomPercent: session.zoomPercent,
       onFrame: (frameEvent) => {
@@ -652,12 +661,29 @@ export async function startPreviewDaemon({
     const allowExternal = Boolean(body.allowExternal);
     const colorScheme = body.colorScheme === "dark" ? "dark" : "light";
     const zoomPercent = clampZoom(body.zoomPercent ?? 100, HTML_ZOOM_STEPS);
+    const renderMarkdownDocs = Boolean(body.renderMarkdownDocs || isMarkdownPath(entryRelPath));
+
+    if (isMermaidPath(entryRelPath) || isMarkdownPath(entryRelPath)) {
+      try {
+        await mermaidBundleLoader.ensureBundle();
+      } catch (err) {
+        if (err?.code === "MERMAID_UNAVAILABLE") {
+          throw makeHttpError(503, err.message, "MERMAID_UNAVAILABLE");
+        }
+        throw err;
+      }
+      if (closed) {
+        throw makeHttpError(503, "Preview daemon is shutting down", "SHUTTING_DOWN");
+      }
+    }
 
     const assetServer = new SessionAssetServer({
       root: jailRoot,
       on,
       wslDistro,
       allowExternal,
+      mermaidBundleLoader,
+      renderMarkdownDocs,
       ...(hcExecImpl ? { hcExecImpl } : {})
     });
     const { origin } = await assetServer.start();
@@ -697,6 +723,7 @@ export async function startPreviewDaemon({
         height,
         dpr,
         allowExternal,
+        renderMarkdownDocs,
         colorScheme,
         zoomPercent,
         currentPath: entryRelPath,
@@ -1027,16 +1054,18 @@ export async function startPreviewDaemon({
         }
 
         if (method === "POST" && action === "key") {
+          let consumed = false;
           await enqueueSessionInput(session, async () => {
             if (session.closed) throw makeHttpError(404, `Session not found: ${sessionId}`);
             if (session.hibernated) {
               await withLifecycleLock(() => reviveSessionIfNeeded(session, session.currentPath));
             }
             if (session.pageSession) {
-              await session.pageSession.dispatchKey(body);
+              const resKey = await session.pageSession.dispatchKey(body);
+              consumed = Boolean(resKey?.consumed);
             }
           });
-          writeJson(res, 200, { ok: true });
+          writeJson(res, 200, { ok: true, consumed });
           return;
         }
 
@@ -1101,7 +1130,7 @@ export async function startPreviewDaemon({
             const norm = normalizeAssetPath(body.path);
             if (!norm.ok) throw makeHttpError(403, `Access denied: ${norm.reason}`);
             if (!norm.relPath) throw makeHttpError(400, "Missing navigation path");
-            if (isMarkdownPath(norm.relPath)) {
+            if (isMarkdownPath(norm.relPath) && !session.renderMarkdownDocs) {
               writeJson(res, 200, {
                 ok: true,
                 seq: session.seq,
