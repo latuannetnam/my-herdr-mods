@@ -914,6 +914,9 @@ export class PageSession {
     this._paused = false;
     this._closed = false;
     this._settleTimer = null;
+    this._lastFastHash = null;
+    this._lastLosslessHash = null;
+    this._lastEmittedQuality = null;
     this._lastCursorAt = 0;
     this._cursor = "default";
     this._mainFrameId = null;
@@ -1319,6 +1322,12 @@ export class PageSession {
     return meta;
   }
 
+  _resetFrameDedup() {
+    this._lastFastHash = null;
+    this._lastLosslessHash = null;
+    this._lastEmittedQuality = null;
+  }
+
   _emitFrame({ data, ext, quality, expectedEpoch = this._stateEpoch }) {
     const run = async () => {
       if (this._closed || this._paused || expectedEpoch !== this._stateEpoch) {
@@ -1350,6 +1359,7 @@ export class PageSession {
         return null;
       }
 
+      this._lastEmittedQuality = quality;
       this._onFrame?.({
         seq,
         framePath: fileName,
@@ -1393,6 +1403,11 @@ export class PageSession {
 
     const epoch = this._stateEpoch;
     const data = Buffer.from(params.data, "base64");
+    const fastHash = crypto.createHash("sha1").update(data).digest("hex");
+    if (fastHash === this._lastFastHash) {
+      return;
+    }
+    this._lastFastHash = fastHash;
     await this._emitFrame({ data, ext: "jpg", quality: "fast", expectedEpoch: epoch });
     if (!this._paused && !this._closed && epoch === this._stateEpoch) {
       this._scheduleSettleCapture();
@@ -1401,6 +1416,7 @@ export class PageSession {
 
   async navigate(url) {
     this._resetBlocked();
+    this._resetFrameDedup();
     const waiter = this._createLoadWaiter();
     try {
       const res = await this._send("Page.navigate", { url });
@@ -1421,6 +1437,7 @@ export class PageSession {
 
   async reload() {
     this._resetBlocked();
+    this._resetFrameDedup();
     const waiter = this._createLoadWaiter();
     try {
       await this._send("Page.reload", { ignoreCache: true });
@@ -1437,6 +1454,7 @@ export class PageSession {
   }
 
   async historyMove(action) {
+    this._resetFrameDedup();
     const history = await this._send("Page.getNavigationHistory");
     const { entries, currentIndex, canGoBack, canGoForward } = computeHistoryFlags(history);
     if (action === "back" && canGoBack) {
@@ -1478,6 +1496,7 @@ export class PageSession {
       this._dpr = Math.min(2, Math.max(1, dpr));
     }
     await this._applyViewport();
+    this._resetFrameDedup();
     if (!this._paused) {
       await this._stopScreencast();
       await this._startScreencast();
@@ -1597,6 +1616,7 @@ export class PageSession {
   async setColorScheme(colorScheme) {
     this._colorScheme = colorScheme === "dark" ? "dark" : "light";
     await this._applyColorScheme();
+    this._resetFrameDedup();
     if (!this._paused) {
       await this.captureLosslessPng().catch(() => {});
     }
@@ -1606,6 +1626,7 @@ export class PageSession {
     this._zoomPercent = clampZoom(zoomPercent, HTML_ZOOM_STEPS);
     await this._installZoomScript();
     await this._applyZoomToCurrentDoc();
+    this._resetFrameDedup();
     if (!this._paused) {
       await this.captureLosslessPng().catch(() => {});
     }
@@ -1624,6 +1645,11 @@ export class PageSession {
       ? Buffer.from(res.data, "base64")
       : Buffer.alloc(0);
     if (data.length > 0) {
+      const pngHash = crypto.createHash("sha1").update(data).digest("hex");
+      if (this._lastEmittedQuality === "lossless" && pngHash === this._lastLosslessHash) {
+        return data;
+      }
+      this._lastLosslessHash = pngHash;
       const seq = await this._emitFrame({
         data,
         ext: "png",
@@ -1648,6 +1674,7 @@ export class PageSession {
     if (this._closed) return;
     const epoch = ++this._stateEpoch;
     this._paused = false;
+    this._resetFrameDedup();
     await this._startScreencast();
     if (this._closed || this._paused) {
       await this._stopScreencast();

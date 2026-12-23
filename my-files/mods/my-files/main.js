@@ -432,6 +432,7 @@ export default class Files extends View {
     this.browserSessionIds = new Set();
     this.previewUrl = null;
     this.framePath = null;
+    this.frameLayers = [];
     this.frameSeq = 0;
     this.frameWidth = 0;
     this.frameHeight = 0;
@@ -696,6 +697,7 @@ export default class Files extends View {
     this.reloadingHtml = false;
     this.previewUrl = null;
     this.framePath = null;
+    this.frameLayers = [];
     this.frameSeq = 0;
     this.frameWidth = 0;
     this.frameHeight = 0;
@@ -774,6 +776,15 @@ export default class Files extends View {
     });
   }
 
+  pushFrameLayer(path) {
+    if (typeof path !== "string" || !path) return;
+    const prev = Array.isArray(this.frameLayers) ? this.frameLayers : [];
+    if (prev.length > 0 && prev[prev.length - 1] === path) return;
+    const next = prev.filter(p => p !== path);
+    next.push(path);
+    this.frameLayers = next.slice(-3);
+  }
+
   applyFramePayload(res) {
     if (!res || typeof res !== "object") return false;
     let changed = false;
@@ -783,6 +794,7 @@ export default class Files extends View {
     }
     if (typeof res.framePath === "string" && res.framePath && res.framePath !== this.framePath) {
       this.framePath = res.framePath;
+      this.pushFrameLayer(res.framePath);
       changed = true;
     }
     if (Number.isFinite(res.width) && res.width > 0 && res.width !== this.frameWidth) {
@@ -861,6 +873,8 @@ export default class Files extends View {
     this.simpleHtmlText = null;
     this.sessionPaused = false;
     this.sessionHibernated = false;
+    this.framePath = null;
+    this.frameLayers = [];
 
     const root = this.root;
     const filePath = this.file;
@@ -935,6 +949,8 @@ export default class Files extends View {
         this.lastSentDpr = dpr;
         this.frameSeq = typeof res.seq === "number" ? res.seq : 0;
         this.framePath = res.framePath || null;
+        this.frameLayers = [];
+        if (this.framePath) this.pushFrameLayer(this.framePath);
         this.frameWidth = res.width || width;
         this.frameHeight = res.height || height;
         this.pageTitle = res.title || "";
@@ -1866,6 +1882,7 @@ export default class Files extends View {
           sessionHibernated: this.sessionHibernated,
           previewUrl: this.previewUrl,
           framePath: this.framePath,
+          frameLayers: [...(this.frameLayers || [])],
           frameSeq: this.frameSeq,
           frameWidth: this.frameWidth,
           frameHeight: this.frameHeight,
@@ -1924,7 +1941,7 @@ export default class Files extends View {
       this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.rawLoading = false; this.fileError = null;
       this.sessionId = null; this.openingHtml = false; this.resumingSession = false; this.sessionPaused = false;
       this.sessionHibernated = false; this.openedInBrowser = false; this.reloadingHtml = false;
-      this.previewUrl = null; this.framePath = null; this.frameSeq = 0; this.frameWidth = 0; this.frameHeight = 0;
+      this.previewUrl = null; this.framePath = null; this.frameLayers = []; this.frameSeq = 0; this.frameWidth = 0; this.frameHeight = 0;
       this.currentPath = ""; this.currentPathFromDaemon = false; this.pageTitle = ""; this.cursor = "default";
       this.blockedExternal = 0; this.canGoBack = false; this.canGoForward = false;
       this.allowExternal = false; this.colorScheme = "light"; this.zoomPercent = 100;
@@ -1961,6 +1978,7 @@ export default class Files extends View {
           this.sessionHibernated = Boolean(saved.sessionHibernated);
           this.previewUrl = saved.previewUrl || null;
           this.framePath = saved.framePath || null;
+          this.frameLayers = Array.isArray(saved.frameLayers) ? [...saved.frameLayers] : (this.framePath ? [this.framePath] : []);
           this.frameSeq = saved.frameSeq || 0;
           this.frameWidth = saved.frameWidth || 0;
           this.frameHeight = saved.frameHeight || 0;
@@ -2735,8 +2753,13 @@ export default class Files extends View {
         this.sendKey("up", e, cx);
       });
 
-    if (this.framePath) {
-      stage = stage.child(image(this.framePath).size_full());
+    const layers = Array.isArray(this.frameLayers) && this.frameLayers.length > 0
+      ? this.frameLayers
+      : (this.framePath ? [this.framePath] : []);
+    if (layers.length > 0) {
+      for (const layerPath of layers) {
+        stage = stage.child(image(layerPath).absolute().top(0).left(0).size_full());
+      }
       if (this.sessionHibernated) {
         stage = stage.child(
           h_flex()

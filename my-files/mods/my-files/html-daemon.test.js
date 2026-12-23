@@ -844,6 +844,106 @@ describe("PageSession request policy & link interception", () => {
     );
   });
 
+  it("deduplicates identical screencast and consecutive lossless frames while resetting on navigation/resume", async () => {
+    const emitted = [];
+    const acks = [];
+    const listeners = new Map();
+    const pngA = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+    const jpgA = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xaa, 0xbb]);
+    const jpgB = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xcc, 0xdd]);
+    let nextPng = pngA;
+
+    const cdp = {
+      async send(method, params) {
+        if (method === "Page.screencastFrameAck") {
+          acks.push(params.sessionId);
+          return {};
+        }
+        if (method === "Page.captureScreenshot") {
+          return { data: nextPng.toString("base64") };
+        }
+        if (method === "Page.navigate") {
+          queueMicrotask(() => {
+            for (const fn of listeners.get("Page.loadEventFired") || []) fn({}, "cdp-dedup");
+          });
+          return { frameId: "main-frame" };
+        }
+        if (method === "Page.reload") {
+          queueMicrotask(() => {
+            for (const fn of listeners.get("Page.loadEventFired") || []) fn({}, "cdp-dedup");
+          });
+          return {};
+        }
+        if (method === "Page.getNavigationHistory") {
+          return {
+            currentIndex: 0,
+            entries: [{ id: 1, url: "http://127.0.0.1:45678/index.html" }]
+          };
+        }
+        if (method === "Runtime.evaluate") {
+          return { result: { value: "Dedup" } };
+        }
+        return {};
+      },
+      on(event, handler) {
+        if (!listeners.has(event)) listeners.set(event, []);
+        listeners.get(event).push(handler);
+        return () => {};
+      }
+    };
+
+    const session = new PageSession({
+      cdp,
+      cdpSessionId: "cdp-dedup",
+      appSessionId: "s-dedup",
+      targetId: "t-dedup",
+      browserContextId: "bc-dedup",
+      sessionOrigin: "http://127.0.0.1:45678",
+      settleDelayMs: 5000,
+      loadTimeoutMs: 50,
+      onFrame: (f) => emitted.push({ ext: f.ext, quality: f.quality, seq: f.seq })
+    });
+    await session.init();
+
+    // Consecutive identical lossless PNGs emit only once.
+    await session.captureLosslessPng();
+    await session.captureLosslessPng();
+    assert.deepEqual(emitted.map((e) => `${e.ext}:${e.quality}`), ["png:lossless"]);
+
+    // Identical screencast frames are ACKed but deduplicated (no extra emit or settle timer).
+    await session._handleScreencastFrame({ sessionId: 101, data: jpgA.toString("base64") });
+    await session._handleScreencastFrame({ sessionId: 102, data: jpgA.toString("base64") });
+    assert.deepEqual(acks, [101, 102]);
+    assert.deepEqual(emitted.map((e) => `${e.ext}:${e.quality}`), ["png:lossless", "jpg:fast"]);
+
+    // Lossless PNG following a fast JPG DOES emit even if identical to the pre-drag PNG.
+    await session.captureLosslessPng();
+    assert.deepEqual(
+      emitted.map((e) => `${e.ext}:${e.quality}`),
+      ["png:lossless", "jpg:fast", "png:lossless"]
+    );
+
+    // Changed screencast frame emits normally.
+    await session._handleScreencastFrame({ sessionId: 103, data: jpgB.toString("base64") });
+    assert.deepEqual(
+      emitted.map((e) => `${e.ext}:${e.quality}`),
+      ["png:lossless", "jpg:fast", "png:lossless", "jpg:fast"]
+    );
+
+    // Resetting via reload/resume/navigate allows the same frame bytes to emit again.
+    await session.reload();
+    assert.equal(emitted.length, 5);
+    assert.equal(emitted[4].quality, "lossless");
+    await session.resume();
+    assert.equal(emitted.length, 6);
+    assert.equal(emitted[5].quality, "lossless");
+    await session.navigate("http://127.0.0.1:45678/index.html");
+    assert.equal(emitted.length, 7);
+    assert.equal(emitted[6].quality, "lossless");
+
+    await session.close();
+  });
+
   it("suppresses stale captureLosslessPng frames when paused in flight and leaves screencast stopped on concurrent pause during resume", async () => {
     const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
     const screencastOps = [];
@@ -2044,7 +2144,7 @@ describe("html-preview-daemon", () => {
     }
   });
 
-  it("writes frames atomically as s<id>-f<seq>.(png|jpg) and keeps only rolling 3-frame window", async () => {
+  it("writes frames atomically as s<id>-f<seq>.(png|jpg) and keeps only rolling 5-frame window", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-daemon-frames-"));
     const rootDir = path.join(tmpDir, "site");
     fs.mkdirSync(rootDir, { recursive: true });
@@ -2077,22 +2177,29 @@ describe("html-preview-daemon", () => {
       const page = fakeBrowser.created[0];
       const jpg = makeTestJpeg(400, 300);
       const png = makeTestPng(400, 300);
-      page.emitFrame({ data: jpg, ext: "jpg", quality: "fast" });
-      page.emitFrame({ data: jpg, ext: "jpg", quality: "fast" });
+      for (let i = 0; i < 5; i++) {
+        page.emitFrame({ data: jpg, ext: "jpg", quality: "fast" });
+      }
       page.emitFrame({ data: png, ext: "png", quality: "lossless" });
       page.emitFrame({ data: png, ext: "png", quality: "lossless" });
 
-      const frame = await client.nextFrame("s1", { after: 4, timeout: 1000 });
+      const frame = await client.nextFrame("s1", { after: 7, timeout: 1000 });
       assert.equal(frame.changed, true);
-      assert.equal(frame.seq, 5);
+      assert.equal(frame.seq, 8);
       assert.equal(frame.quality, "lossless");
-      assert.equal(frame.framePath, "data/my-files-preview/s1-f5.png");
+      assert.equal(frame.framePath, "data/my-files-preview/s1-f8.png");
 
       // Give async unlink a tick if still completing.
       await new Promise((r) => setTimeout(r, 30));
       const files = fs.readdirSync(framesDir).sort();
       assert.equal(files.some((n) => n.endsWith(".tmp")), false);
-      assert.deepEqual(files, ["s1-f3.jpg", "s1-f4.png", "s1-f5.png"]);
+      assert.deepEqual(files, [
+        "s1-f4.jpg",
+        "s1-f5.jpg",
+        "s1-f6.jpg",
+        "s1-f7.png",
+        "s1-f8.png"
+      ]);
 
       await daemon.close();
       const afterShutdown = fs.existsSync(framesDir) ? fs.readdirSync(framesDir) : [];

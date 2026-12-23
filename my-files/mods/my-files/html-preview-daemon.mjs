@@ -223,6 +223,7 @@ export async function startPreviewDaemon({
   idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   browserGraceMs = DEFAULT_BROWSER_GRACE_MS,
   maxActiveSessions = DEFAULT_MAX_ACTIVE_SESSIONS,
+  frameKeepCount = 5,
   browserController: customBrowserController,
   hcExecImpl = null,
   env = process.env,
@@ -388,7 +389,7 @@ export async function startPreviewDaemon({
         const sessionFrames = names.filter(
           (name) => name.startsWith(`${session.sessionId}-f`) && !name.endsWith(".tmp")
         );
-        const toDelete = selectFramesToDelete(sessionFrames, 3);
+        const toDelete = selectFramesToDelete(sessionFrames, frameKeepCount);
         await Promise.all(
           toDelete.map((name) => fsp.unlink(path.join(resolvedFramesDir, name)).catch(() => {}))
         );
