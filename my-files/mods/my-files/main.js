@@ -40,6 +40,7 @@ import {
   formatByteSize,
   formatBreadcrumb,
   buildPreviewProps,
+  isDaemonStaleOrUnreachableError,
   resolveShortcutAction,
   boundFileText,
   classifyLink,
@@ -796,10 +797,13 @@ export default class Files extends View {
         cx2.notify();
       } catch (err) {
         if (this.sessionGen !== expectedGen || this.sessionId !== sessionId) return;
-        if (err?.status === 404 || err?.status === 401) {
-          if (err?.status === 401) this.daemonClient = null;
+        const staleDaemon = isDaemonStaleOrUnreachableError(err);
+        if (err?.status === 404 || staleDaemon) {
+          if (staleDaemon && this.daemonClient === client) this.daemonClient = null;
           this.sessionId = null;
           this.sessionPaused = false;
+          this.sessionHibernated = false;
+          this.resumingSession = false;
           this.openHtmlSession(cx2);
           return;
         }
@@ -900,6 +904,7 @@ export default class Files extends View {
     const expectedGen = ++this.sessionGen;
     this.stopLongPoll();
     this.openingHtml = true;
+    this.resumingSession = false;
     this.htmlError = null;
     this.fallbackSimpleHtml = false;
     this.simpleHtmlText = null;
@@ -942,15 +947,16 @@ export default class Files extends View {
     };
 
     cx.spawn(async cx2 => {
+      let activeClient = null;
       try {
-        let activeClient = await this.ensureDaemonClient();
+        activeClient = await this.ensureDaemonClient();
         if (this.sessionGen !== expectedGen || this.closing) return;
         let res;
         try {
           res = await activeClient.openSession(openOpts);
         } catch (firstErr) {
-          if (firstErr?.status === 401) {
-            this.daemonClient = null;
+          if (isDaemonStaleOrUnreachableError(firstErr)) {
+            if (this.daemonClient === activeClient) this.daemonClient = null;
             const freshClient = await this.ensureDaemonClient();
             if (this.sessionGen !== expectedGen || this.closing) return;
             activeClient = freshClient;
@@ -1002,6 +1008,9 @@ export default class Files extends View {
         }
       } catch (err) {
         if (this.sessionGen !== expectedGen || this.closing) return;
+        if (isDaemonStaleOrUnreachableError(err) && activeClient && this.daemonClient === activeClient) {
+          this.daemonClient = null;
+        }
         this.htmlError = classifyHtmlError(err);
         if (
           this.isMermaidMarkdown &&
@@ -1029,6 +1038,7 @@ export default class Files extends View {
     const client = this.daemonClient;
 
     cx.spawn(async cx2 => {
+      let consecutiveTransportErrors = 0;
       while (this.pollGen === gen && this.sessionId === sessionId && this.shouldPreviewBeActive()) {
         const abort = createAbortHandle();
         this.pollAbort = abort;
@@ -1038,6 +1048,7 @@ export default class Files extends View {
             timeout: POLL_TIMEOUT_MS,
             signal: abort.signal
           });
+          consecutiveTransportErrors = 0;
           if (this.pollGen !== gen || this.sessionId !== sessionId) break;
           if (res?.hibernated) {
             this.sessionHibernated = true;
@@ -1064,10 +1075,21 @@ export default class Files extends View {
             break;
           }
           if (err?.status === 401) {
-            this.daemonClient = null;
+            if (this.daemonClient === client) this.daemonClient = null;
             this.sessionId = null;
             this.openHtmlSession(cx2);
             break;
+          }
+          if (isDaemonStaleOrUnreachableError(err)) {
+            consecutiveTransportErrors += 1;
+            if (consecutiveTransportErrors >= 2) {
+              if (this.daemonClient === client) this.daemonClient = null;
+              this.sessionId = null;
+              this.openHtmlSession(cx2);
+              break;
+            }
+            await cx2.sleep(250);
+            continue;
           }
           await cx2.sleep(500);
         } finally {
@@ -1310,8 +1332,9 @@ export default class Files extends View {
         cx2.notify();
       } catch (err) {
         if (this.sessionId !== sessionId) return;
-        if (err?.status === 404 || err?.status === 401) {
-          if (err?.status === 401) this.daemonClient = null;
+        const staleDaemon = isDaemonStaleOrUnreachableError(err);
+        if (err?.status === 404 || staleDaemon) {
+          if (staleDaemon && this.daemonClient === client) this.daemonClient = null;
           this.sessionId = null;
           this.openHtmlSession(cx2);
           return;
@@ -1601,15 +1624,16 @@ export default class Files extends View {
     }
 
     cx.spawn(async cx2 => {
+      let activeClient = null;
       try {
-        let activeClient = await this.ensureDaemonClient();
+        activeClient = await this.ensureDaemonClient();
         if (this.imageGen !== expectedGen || this.file !== filePath || !this.current(context) || this.closing) return;
         let res;
         try {
           res = await activeClient.fetchMedia({ root, path: filePath, on, wslDistro });
         } catch (firstErr) {
-          if (firstErr?.status === 401) {
-            this.daemonClient = null;
+          if (isDaemonStaleOrUnreachableError(firstErr)) {
+            if (this.daemonClient === activeClient) this.daemonClient = null;
             const freshClient = await this.ensureDaemonClient();
             if (this.imageGen !== expectedGen || this.file !== filePath || !this.current(context) || this.closing) return;
             activeClient = freshClient;
@@ -1639,6 +1663,9 @@ export default class Files extends View {
         }
       } catch (err) {
         if (this.imageGen !== expectedGen || this.file !== filePath || !this.current(context) || this.closing) return;
+        if (isDaemonStaleOrUnreachableError(err) && activeClient && this.daemonClient === activeClient) {
+          this.daemonClient = null;
+        }
         if (!silent || err?.status === 404) {
           this.imageMeta = null;
           this.imageError = err?.status === 404

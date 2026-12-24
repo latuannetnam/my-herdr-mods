@@ -835,3 +835,11 @@ export function findActiveSpaceTransferTab(spaceList, paneList) {
   if (!hit) return null;
   return { spaceId: activeSpace.id, tabId: hit.tab };
 }
+
+export function isDaemonStaleOrUnreachableError(err) {
+  if (!err) return false;
+  if (err.name === "AbortError") return false;
+  if (err.status === 401) return true;
+  if (typeof err.status === "number" && err.status > 0) return false;
+  return true;
+}

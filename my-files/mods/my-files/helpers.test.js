@@ -28,6 +28,7 @@ import {
   formatByteSize,
   formatBreadcrumb,
   buildPreviewProps,
+  isDaemonStaleOrUnreachableError,
   resolveShortcutAction,
   boundFileText,
   classifyLink,
@@ -657,4 +658,43 @@ test("updateFrameLayerStack pins an aged anchor, deduplicates paths, caps recent
   assert.notEqual(lagState.anchor, "a1.png");
   assert.equal(lagState.layers[0], lagState.anchor);
   assert.ok(lagState.seq - lagState.anchorSeq <= 5);
+});
+
+test("isDaemonStaleOrUnreachableError distinguishes stale/dead daemon errors from HTTP and abort errors", () => {
+  assert.equal(isDaemonStaleOrUnreachableError(null), false);
+  assert.equal(isDaemonStaleOrUnreachableError(undefined), false);
+
+  const abortErr = new Error("The operation was aborted");
+  abortErr.name = "AbortError";
+  assert.equal(isDaemonStaleOrUnreachableError(abortErr), false);
+
+  const authErr = new Error("Unauthorized");
+  authErr.status = 401;
+  assert.equal(isDaemonStaleOrUnreachableError(authErr), true);
+
+  const notFound = new Error("Not found");
+  notFound.status = 404;
+  assert.equal(isDaemonStaleOrUnreachableError(notFound), false);
+
+  const badReq = new Error("Bad request");
+  badReq.status = 400;
+  assert.equal(isDaemonStaleOrUnreachableError(badReq), false);
+
+  const mermaidErr = new Error("Offline");
+  mermaidErr.status = 503;
+  mermaidErr.code = "MERMAID_UNAVAILABLE";
+  assert.equal(isDaemonStaleOrUnreachableError(mermaidErr), false);
+
+  const serverErr = new Error("Internal error");
+  serverErr.status = 500;
+  assert.equal(isDaemonStaleOrUnreachableError(serverErr), false);
+
+  assert.equal(
+    isDaemonStaleOrUnreachableError(
+      new Error("fetching http://127.0.0.1:58423/session/open failed: error sending request for url (http://127.0.0.1:58423/session/open)")
+    ),
+    true
+  );
+  assert.equal(isDaemonStaleOrUnreachableError(new TypeError("fetch failed")), true);
+  assert.equal(isDaemonStaleOrUnreachableError(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })), true);
 });
