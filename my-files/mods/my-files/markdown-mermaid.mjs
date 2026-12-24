@@ -1053,8 +1053,8 @@ function buildStyles() {
     ".herdr-mm-pct { min-width: 44px; font-variant-numeric: tabular-nums; }",
     ".herdr-mermaid-viewport { position: relative; width: 100%; max-height: 520px; min-height: 160px; overflow: hidden; display: flex; align-items: center; justify-content: center; cursor: grab; user-select: none; outline: none; }",
     ".herdr-mermaid-viewport.is-grabbing { cursor: grabbing; }",
-    ".herdr-mermaid-stage { transform-origin: center center; display: flex; align-items: center; justify-content: center; will-change: transform; }",
-    ".herdr-mermaid-stage svg { display: block; max-width: none !important; }",
+    ".herdr-mermaid-stage { flex: none; display: flex; align-items: center; justify-content: center; }",
+    ".herdr-mermaid-stage svg { flex: none; display: block; max-width: none !important; }",
     ".herdr-mermaid-error { padding: 14px 16px; margin: 12px; background: var(--err-bg); border: 1px solid var(--err-border); border-radius: 8px; color: var(--err-fg); max-width: calc(100% - 24px); max-height: calc(100% - 24px); overflow: auto; user-select: text; cursor: text; }",
     ".herdr-mermaid-error-title { font-weight: 600; margin-bottom: 4px; font-size: 13px; }",
     ".herdr-mermaid-error-msg { font-size: 12px; margin-bottom: 8px; white-space: pre-wrap; }",
@@ -1130,7 +1130,23 @@ function buildInlineScript() {
   }
 
   function applyTransform(stage, pctBtn, state) {
-    stage.style.transform = "translate(" + state.panX + "px, " + state.panY + "px) scale(" + state.scale + ")";
+    var svg = stage.querySelector ? stage.querySelector("svg") : null;
+    if (svg && !state.hasError && state.natW > 0 && state.natH > 0) {
+      var scaledW = Math.max(1, Math.round(state.natW * state.scale));
+      var scaledH = Math.max(1, Math.round(state.natH * state.scale));
+      svg.setAttribute("width", String(scaledW));
+      svg.setAttribute("height", String(scaledH));
+      if (svg.style) {
+        svg.style.width = scaledW + "px";
+        svg.style.height = scaledH + "px";
+      }
+    }
+    var px = Math.round(state.panX);
+    var py = Math.round(state.panY);
+    stage.style.transform = (px === 0 && py === 0) ? "none" : "translate(" + px + "px, " + py + "px)";
+    if (typeof stage.setAttribute === "function") {
+      stage.setAttribute("data-scale", String(Math.round(state.scale * 1000) / 1000));
+    }
     if (pctBtn) {
       pctBtn.textContent = Math.round(state.scale * 100) + "%";
     }
@@ -1141,8 +1157,10 @@ function buildInlineScript() {
     if (vb && vb.width > 0 && vb.height > 0) {
       return { width: vb.width, height: vb.height };
     }
-    var attrW = parseFloat(svgEl.getAttribute("width"));
-    var attrH = parseFloat(svgEl.getAttribute("height"));
+    var rawW = svgEl.getAttribute("width");
+    var rawH = svgEl.getAttribute("height");
+    var attrW = (typeof rawW === "string" && rawW.indexOf("%") === -1) ? parseFloat(rawW) : NaN;
+    var attrH = (typeof rawH === "string" && rawH.indexOf("%") === -1) ? parseFloat(rawH) : NaN;
     if (isFinite(attrW) && attrW > 0 && isFinite(attrH) && attrH > 0) {
       return { width: attrW, height: attrH };
     }
@@ -1239,8 +1257,15 @@ function buildInlineScript() {
     }
     var imported = document.importNode(svgEl, true);
     var dims = measureSvg(imported);
-    imported.setAttribute("width", String(Math.ceil(dims.width)));
-    imported.setAttribute("height", String(Math.ceil(dims.height)));
+    if (!imported.getAttribute("viewBox") && dims.width > 0 && dims.height > 0) {
+      imported.setAttribute("viewBox", "0 0 " + dims.width + " " + dims.height);
+    }
+    var ceilW = Math.ceil(dims.width);
+    var ceilH = Math.ceil(dims.height);
+    imported.setAttribute("width", String(ceilW));
+    imported.setAttribute("height", String(ceilH));
+    imported.style.width = ceilW + "px";
+    imported.style.height = ceilH + "px";
     imported.style.maxWidth = "none";
     stage.appendChild(imported);
     return dims;
@@ -1249,6 +1274,9 @@ function buildInlineScript() {
   function renderErrorBox(stage, err, source) {
     stage.replaceChildren();
     stage.style.transform = "";
+    if (typeof stage.removeAttribute === "function") {
+      stage.removeAttribute("data-scale");
+    }
     var box = document.createElement("div");
     box.className = "herdr-mermaid-error";
     var heading = document.createElement("div");

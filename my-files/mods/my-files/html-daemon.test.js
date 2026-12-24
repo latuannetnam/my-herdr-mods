@@ -3990,27 +3990,30 @@ describe("html-preview-daemon", () => {
         await waitTwoRaf();
       };
 
-      // Zoom +, −, 100% update transform scale
+      // Zoom +, −, 100% scale SVG vector dimensions (no CSS scale() blur)
+      const assertCardScale = async (expectedScale, expectedWidth) => {
+        const snap = await page._eval(`(() => {
+          const stage = document.querySelector('[data-mermaid-index="0"] .herdr-mermaid-stage');
+          const svg = stage.querySelector('svg');
+          return {
+            transform: stage.style.transform || '',
+            dataScale: stage.getAttribute('data-scale'),
+            width: Math.round(svg.getBoundingClientRect().width)
+          };
+        })()`);
+        assert.doesNotMatch(snap.transform, /scale\(/);
+        assert.equal(snap.dataScale, String(expectedScale));
+        assert.equal(snap.width, expectedWidth);
+      };
+
       await clickSelector('[data-mermaid-index="0"] [data-action="zoom-in"]');
-      assert.match(
-        String(await page._eval('document.querySelector(\'[data-mermaid-index="0"] .herdr-mermaid-stage\').style.transform')),
-        /scale\(1\.25\)/
-      );
+      await assertCardScale(1.25, 300);
       await clickSelector('[data-mermaid-index="0"] [data-action="zoom-out"]');
-      assert.match(
-        String(await page._eval('document.querySelector(\'[data-mermaid-index="0"] .herdr-mermaid-stage\').style.transform')),
-        /scale\(1\)/
-      );
+      await assertCardScale(1, 240);
       await clickSelector('[data-mermaid-index="0"] [data-action="zoom-out"]');
-      assert.match(
-        String(await page._eval('document.querySelector(\'[data-mermaid-index="0"] .herdr-mermaid-stage\').style.transform')),
-        /scale\(0\.9\)/
-      );
+      await assertCardScale(0.9, 216);
       await clickSelector('[data-mermaid-index="0"] [data-action="zoom-reset"]');
-      assert.match(
-        String(await page._eval('document.querySelector(\'[data-mermaid-index="0"] .herdr-mermaid-stage\').style.transform')),
-        /scale\(1\)/
-      );
+      await assertCardScale(1, 240);
 
       // Focus Modal opens via ⤢ and closes via two-stage Escape
       await clickSelector('[data-mermaid-index="0"] [data-action="focus-open"]');

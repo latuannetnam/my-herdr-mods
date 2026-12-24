@@ -210,6 +210,9 @@ test("wrapMarkdownMermaidDocument emits bounded viewport CSS, strict Mermaid con
   assert.match(html, /^<!DOCTYPE html>/i);
   assert.ok(html.includes('<script src="/_herdr/mermaid.min.js"></script>'));
   assert.ok(html.includes("max-height: 520px"));
+  assert.ok(!html.includes("will-change: transform"));
+  assert.ok(html.includes(".herdr-mermaid-stage { flex: none;"));
+  assert.ok(html.includes(".herdr-mermaid-stage svg { flex: none;"));
   assert.ok(html.includes('securityLevel: "strict"'));
   assert.ok(html.includes("startOnLoad: false"));
   assert.ok(html.includes("window.__herdrMermaidReady = false"));
@@ -328,12 +331,13 @@ test("zoom-out and Ctrl+Wheel down do not jump up to 25% when auto-fitted below 
   const listeners = new Map();
   const makeEl = (tag) => {
     const elListeners = new Map();
+    const attrs = new Map();
     return {
       tagName: tag,
       hidden: false,
       disabled: false,
       textContent: "",
-      style: { transform: "", height: "", maxWidth: "" },
+      style: { transform: "", height: "", maxWidth: "", width: "" },
       classList: { contains: (c) => c === "herdr-standalone", add() {}, remove() {} },
       addEventListener(type, fn) {
         if (!elListeners.has(type)) elListeners.set(type, []);
@@ -342,12 +346,16 @@ test("zoom-out and Ctrl+Wheel down do not jump up to 25% when auto-fitted below 
       dispatch(type, evt) {
         for (const fn of elListeners.get(type) || []) fn(evt);
       },
-      setAttribute() {},
+      setAttribute(name, val) { attrs.set(name, String(val)); },
       getAttribute(name) {
         if (name === "data-action") return this._action || "";
-        return null;
+        return attrs.has(name) ? attrs.get(name) : null;
       },
-      querySelector(sel) { return this._children?.[sel] || null; },
+      removeAttribute(name) { attrs.delete(name); },
+      querySelector(sel) {
+        if (sel === "svg") return this._svg || null;
+        return this._children?.[sel] || null;
+      },
       querySelectorAll(sel) { return this._lists?.[sel] || []; },
       replaceChildren() { this._svg = null; },
       appendChild(node) { this._svg = node; },
@@ -375,12 +383,13 @@ test("zoom-out and Ctrl+Wheel down do not jump up to 25% when auto-fitted below 
   };
   card._lists = { "[data-action]": [zoomOutBtn, pctBtn] };
 
+  const svgAttrs = new Map();
   const fakeSvg = {
     nodeName: "svg",
     viewBox: { baseVal: { width: 3500, height: 1000 } },
-    style: { maxWidth: "" },
-    setAttribute() {},
-    getAttribute() { return null; },
+    style: { maxWidth: "", width: "", height: "" },
+    setAttribute(name, val) { svgAttrs.set(name, String(val)); },
+    getAttribute(name) { return svgAttrs.has(name) ? svgAttrs.get(name) : null; },
     querySelectorAll() { return []; },
     getBoundingClientRect() { return { width: 3500, height: 1000 }; }
   };
@@ -416,6 +425,11 @@ test("zoom-out and Ctrl+Wheel down do not jump up to 25% when auto-fitted below 
   assert.equal(fakeWindow.__herdrMermaidReady, true);
   // Fit scale for 3500px inside 640-32=608px is ~0.1737 (17%).
   assert.equal(pctBtn.textContent, "17%");
+  assert.equal(stage.style.transform, "none");
+  assert.ok(!stage.style.transform.includes("scale("));
+  assert.equal(stage.getAttribute("data-scale"), "0.174");
+  assert.equal(fakeSvg.getAttribute("width"), "608");
+  assert.equal(fakeSvg.style.width, "608px");
 
   zoomOutBtn.dispatch("click", { currentTarget: zoomOutBtn });
   assert.equal(pctBtn.textContent, "17%");
@@ -442,6 +456,10 @@ test("zoom-out and Ctrl+Wheel down do not jump up to 25% when auto-fitted below 
     preventDefault() {}
   });
   assert.equal(pctBtn.textContent, "20%");
+  assert.ok(!stage.style.transform.includes("scale("));
+  assert.equal(stage.getAttribute("data-scale"), "0.2");
+  assert.equal(fakeSvg.getAttribute("width"), "699");
+  assert.equal(fakeSvg.style.width, "699px");
 
   // Horizontal wheel scroll with Ctrl held (deltaY === 0) must not zoom or preventDefault.
   let hPrevented = false;
