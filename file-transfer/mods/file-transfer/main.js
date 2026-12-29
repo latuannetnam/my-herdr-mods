@@ -8,7 +8,10 @@ import {
   Popup,
   Input,
   InputState,
-  Checkbox
+  Checkbox,
+  v_virtual_list,
+  Scrollbar,
+  VirtualListScrollHandle
 } from "gpui-base";
 import {
   spaces,
@@ -37,6 +40,7 @@ import {
   translateWslPath,
   sortEntries,
   filterEntries,
+  buildPaneListItems,
   computeSelection,
   summarizeSelection,
   formatBytes,
@@ -72,7 +76,11 @@ function makeDefaultPane(endpoint = "local") {
     sortDir: "asc",
     filterOpen: false,
     filterQuery: "",
-    pathEditOpen: false
+    pathEditOpen: false,
+    lastClickKey: null,
+    lastClickAt: 0,
+    _visCache: null,
+    _summaryCache: null
   };
 }
 
@@ -113,6 +121,13 @@ export default class FileTransfer extends View {
     this.client = null;
     this.dismissed = false;
     this.statusLineNote = "";
+    this.currentModifiers = {};
+    this.lastMouseDown = { modifiers: {}, clickCount: 1, ts: 0 };
+    this.lastQueueFingerprint = "";
+    this.listScroll = {
+      left: VirtualListScrollHandle.new(),
+      right: VirtualListScrollHandle.new()
+    };
     this.queueSnapshot = {
       jobs: [],
       summary: {
@@ -208,6 +223,13 @@ export default class FileTransfer extends View {
 
   close() {
     this.dismissed = true;
+    for (const sh of Object.values(this.listScroll || {})) {
+      try {
+        sh.release();
+      } catch {
+        // already released
+      }
+    }
     for (const st of Object.values(this.inputs || {})) {
       try {
         st.release();
@@ -319,6 +341,9 @@ export default class FileTransfer extends View {
     pane.selected = new Set();
     pane.anchorIndex = null;
     pane.error = null;
+    pane._visCache = null;
+    pane._summaryCache = null;
+    this.listScroll[side]?.scroll_to_item(0, "top");
   }
 
   async consumePendingLaunch(cx) {
@@ -387,6 +412,7 @@ export default class FileTransfer extends View {
     pane.error = null;
     cx.notify();
 
+    const prevPath = pane.path;
     try {
       const res = await this.client.list({
         endpoint: pane.endpoint,
@@ -399,6 +425,11 @@ export default class FileTransfer extends View {
       pane.entries = res.entries || [];
       pane.truncated = Boolean(res.truncated);
       pane.error = null;
+      pane._visCache = null;
+      pane._summaryCache = null;
+      if (pane.path !== prevPath) {
+        this.listScroll[side]?.scroll_to_item(0, "top");
+      }
       const validNames = new Set(pane.entries.map(e => e.name));
       pane.selected = new Set([...pane.selected].filter(n => validNames.has(n)));
       this.persistPaneState();
@@ -444,13 +475,17 @@ export default class FileTransfer extends View {
     try {
       const prevEvents = this.lastEventSeq;
       const snap = await this.client.queue();
-      this.queueSnapshot = snap;
-      this.publishStatus();
-
+      const fp = JSON.stringify(snap);
+      const changed = fp !== this.lastQueueFingerprint || snap.eventSeq > prevEvents;
       const s = snap.summary || {};
       const hasWork = (s.activeCount || 0) > 0 || (s.queuedCount || 0) > 0 || Boolean(s.hasConflict);
-      if (hasWork && !this.userCollapsedQueue && !this.queueExpanded) {
-        this.queueExpanded = true;
+      if (changed) {
+        this.lastQueueFingerprint = fp;
+        this.queueSnapshot = snap;
+        this.publishStatus();
+        if (hasWork && !this.userCollapsedQueue && !this.queueExpanded) {
+          this.queueExpanded = true;
+        }
       }
 
       if (snap.eventSeq > prevEvents) {
@@ -489,7 +524,9 @@ export default class FileTransfer extends View {
         closeOverlay(this.overlayId);
         return;
       }
-      cx.notify();
+      if (changed) {
+        cx.notify();
+      }
     } catch (err) {
       if (!err?.status && !this.reconnecting && !this.dismissed) {
         this.reconnecting = true;
@@ -504,7 +541,162 @@ export default class FileTransfer extends View {
 
   visibleEntries(side) {
     const pane = this.panes[side];
-    return sortEntries(filterEntries(pane.entries, pane.filterQuery, pane.showHidden), pane.sortBy, pane.sortDir);
+    const c = pane._visCache;
+    if (
+      c &&
+      c.entries === pane.entries &&
+      c.filterQuery === pane.filterQuery &&
+      c.showHidden === pane.showHidden &&
+      c.sortBy === pane.sortBy &&
+      c.sortDir === pane.sortDir
+    ) {
+      return c.result;
+    }
+    const result = sortEntries(
+      filterEntries(pane.entries, pane.filterQuery, pane.showHidden),
+      pane.sortBy,
+      pane.sortDir
+    );
+    pane._visCache = {
+      entries: pane.entries,
+      filterQuery: pane.filterQuery,
+      showHidden: pane.showHidden,
+      sortBy: pane.sortBy,
+      sortDir: pane.sortDir,
+      result
+    };
+    return result;
+  }
+
+  paneSummary(side, vis) {
+    const pane = this.panes[side];
+    const c = pane._summaryCache;
+    if (c && c.vis === vis && c.selected === pane.selected) {
+      return c.result;
+    }
+    const result = summarizeSelection(vis, pane.selected);
+    pane._summaryCache = { vis, selected: pane.selected, result };
+    return result;
+  }
+
+  renderVirtualRow(side, item, t) {
+    if (item.kind === "parent") {
+      return h_flex()
+        .w_full()
+        .h(26)
+        .flex_none()
+        .px(8)
+        .gap(8)
+        .items_center()
+        .cursor_pointer()
+        .hover(s => s.bg(t.hover))
+        .child(svg("mods/file-transfer/folder.svg").size(13).flex_none().text_color(t.muted))
+        .child(div().flex_1().text_color(t.muted).child(".."));
+    }
+    const pane = this.panes[side];
+    const entry = item.entry;
+    const selected = pane.selected.has(entry.name);
+    const isHidden = entry.name.startsWith(".");
+    const isDir = Boolean(entry.dir || entry.targetDir);
+    return h_flex()
+      .w_full()
+      .h(26)
+      .flex_none()
+      .px(8)
+      .gap(8)
+      .items_center()
+      .cursor_pointer()
+      .bg(selected ? t.selected : t.background)
+      .hover(s => s.bg(selected ? t.selected : t.hover))
+      .child(
+        svg(`mods/file-transfer/${isDir ? "folder" : "file"}.svg`)
+          .size(13)
+          .flex_none()
+          .text_color(isDir ? t.accent : t.muted)
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_color(isHidden ? t.dim : t.foreground)
+          .child(entry.name + (entry.link ? " →" : ""))
+      )
+      .child(
+        div()
+          .w(68)
+          .flex_none()
+          .text_right()
+          .text_size(11)
+          .text_color(t.muted)
+          .child(entry.dir ? "" : formatBytes(entry.size))
+      )
+      .child(
+        div()
+          .w(84)
+          .flex_none()
+          .text_right()
+          .text_size(11)
+          .text_color(t.dim)
+          .child(formatShortDate(entry.mtime))
+      );
+  }
+
+  handleRowClick(side, key, vis, cx) {
+    const pane = this.panes[side];
+    this.activeSide = side;
+    this.handle.focus();
+    const now = Date.now();
+    const recentMods = now - (this.lastMouseDown?.ts || 0) <= 500 ? this.lastMouseDown.modifiers : {};
+    const mods = {
+      shift: Boolean(recentMods.shift || this.currentModifiers.shift),
+      control: Boolean(recentMods.control || this.currentModifiers.control),
+      platform: Boolean(recentMods.platform || this.currentModifiers.platform)
+    };
+    const hasMod = mods.shift || mods.control || mods.platform;
+    const isDouble = !hasMod && key === pane.lastClickKey && now - (pane.lastClickAt || 0) <= 450;
+
+    if (key === "..parent..") {
+      if (isDouble && pane.parent) {
+        pane.lastClickKey = null;
+        pane.lastClickAt = 0;
+        pane.path = pane.parent;
+        pane.selected = new Set();
+        pane.anchorIndex = null;
+        cx.spawn(async cx2 => this.refreshPane(side, cx2));
+      } else {
+        pane.lastClickKey = key;
+        pane.lastClickAt = now;
+        cx.notify();
+      }
+      return;
+    }
+
+    const name = key.startsWith("e:") ? key.slice(2) : key;
+    const idx = vis.findIndex(e => e?.name === name);
+    if (idx < 0) {
+      cx.notify();
+      return;
+    }
+    const entry = vis[idx];
+    if (isDouble) {
+      pane.lastClickKey = null;
+      pane.lastClickAt = 0;
+      if (entry.dir || entry.targetDir) {
+        pane.path = joinEndpointPath(pane.path, entry.name, pane.endpoint);
+        pane.selected = new Set();
+        pane.anchorIndex = null;
+        cx.spawn(async cx2 => this.refreshPane(side, cx2));
+      }
+      return;
+    }
+
+    const next = computeSelection(vis, pane.selected, pane.anchorIndex, idx, mods);
+    pane.selected = next.selected;
+    pane.anchorIndex = next.anchorIndex;
+    pane.lastClickKey = key;
+    pane.lastClickAt = now;
+    cx.notify();
   }
 
   async enqueueSelected(side, cx) {
@@ -1083,7 +1275,8 @@ export default class FileTransfer extends View {
     const other = this.panes[otherSide];
     const isActive = this.activeSide === side;
     const vis = this.visibleEntries(side);
-    const summary = summarizeSelection(vis, pane.selected);
+    const summary = this.paneSummary(side, vis);
+    const items = buildPaneListItems(vis, pane.parent);
     const popupKey = `endpoint-${side}`;
     const driveKey = `drives-${side}`;
     const endpointLabel = pane.endpoint === "local" ? "Local" : pane.endpoint;
@@ -1680,102 +1873,6 @@ export default class FileTransfer extends View {
           .child(`Modified${sortArrow("mtime")}`)
       );
 
-    const rows = [];
-    if (pane.parent) {
-      rows.push(
-        h_flex()
-          .id(`ft-row-${side}-parent`)
-          .h(26)
-          .flex_none()
-          .px(8)
-          .gap(8)
-          .items_center()
-          .cursor_pointer()
-          .hover(s => s.bg(t.hover))
-          .on_mouse_down("left", (e, cx) => {
-            this.activeSide = side;
-            this.handle.focus();
-            if (e.click_count >= 2 && pane.parent) {
-              pane.path = pane.parent;
-              pane.selected = new Set();
-              cx.spawn(async cx2 => this.refreshPane(side, cx2));
-            } else {
-              cx.notify();
-            }
-          })
-          .child(svg("mods/file-transfer/folder.svg").size(13).flex_none().text_color(t.muted))
-          .child(div().flex_1().text_color(t.muted).child(".."))
-      );
-    }
-
-    vis.forEach((entry, idx) => {
-      const selected = pane.selected.has(entry.name);
-      const isHidden = entry.name.startsWith(".");
-      rows.push(
-        h_flex()
-          .id(`ft-row-${side}-${idx}`)
-          .h(26)
-          .flex_none()
-          .px(8)
-          .gap(8)
-          .items_center()
-          .cursor_pointer()
-          .bg(selected ? t.selected : t.background)
-          .hover(s => s.bg(selected ? t.selected : t.hover))
-          .on_mouse_down("left", (e, cx) => {
-            this.activeSide = side;
-            this.handle.focus();
-            if (e.click_count >= 2 && (entry.dir || entry.targetDir)) {
-              pane.path = joinEndpointPath(pane.path, entry.name, pane.endpoint);
-              pane.selected = new Set();
-              pane.anchorIndex = null;
-              cx.spawn(async cx2 => this.refreshPane(side, cx2));
-              return;
-            }
-            if (e.click_count >= 2) {
-              // Double-click on a file does NOT auto-transfer (Spec §6.2 #5)
-              return;
-            }
-            const next = computeSelection(vis, pane.selected, pane.anchorIndex, idx, e.modifiers || {});
-            pane.selected = next.selected;
-            pane.anchorIndex = next.anchorIndex;
-            cx.notify();
-          })
-          .child(
-            svg(`mods/file-transfer/${entry.dir || entry.targetDir ? "folder" : "file"}.svg`)
-              .size(13)
-              .flex_none()
-              .text_color(entry.dir || entry.targetDir ? t.accent : t.muted)
-          )
-          .child(
-            div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
-              .text_color(isHidden ? t.dim : t.foreground)
-              .child(entry.name + (entry.link ? " →" : ""))
-          )
-          .child(
-            div()
-              .w(68)
-              .flex_none()
-              .text_right()
-              .text_size(11)
-              .text_color(t.muted)
-              .child(entry.dir ? "" : formatBytes(entry.size))
-          )
-          .child(
-            div()
-              .w(84)
-              .flex_none()
-              .text_right()
-              .text_size(11)
-              .text_color(t.dim)
-              .child(formatShortDate(entry.mtime))
-          )
-      );
-    });
-
     const summaryBar = h_flex()
       .h(24)
       .flex_none()
@@ -1824,27 +1921,57 @@ export default class FileTransfer extends View {
       .when(Boolean(promptBar), el => el.child(promptBar))
       .when(Boolean(deleteBar), el => el.child(deleteBar))
       .child(colHeader)
+      .when(Boolean(pane.error), el =>
+        el.child(
+          div()
+            .flex_none()
+            .px(10)
+            .py(6)
+            .bg(t.surface)
+            .border_b(1)
+            .border_color(t.blocked)
+            .text_size(11.5)
+            .text_color(t.blocked)
+            .child(pane.error)
+        )
+      )
       .child(
-        v_flex()
+        div()
           .id(`ft-list-${side}`)
           .flex_1()
           .min_h(0)
-          .overflow_y_scrollbar()
-          .on_mouse_down("left", (_e, cx) => {
+          .relative()
+          .on_mouse_down("left", (e, cx) => {
             this.activeSide = side;
+            this.lastMouseDown = { modifiers: e.modifiers || {}, clickCount: e.click_count || 1, ts: Date.now() };
             this.handle.focus();
             cx.notify();
           })
           .on_drop((event, cx) => cx.spawn(async cx2 => this.handleDrop(side, event.paths, cx2)))
-          .children(rows)
-          .when(Boolean(pane.error) || (rows.length === 0 && !pane.loading), el =>
-            el.child(
-              div()
-                .p(12)
-                .text_size(11.5)
-                .text_color(pane.error ? t.blocked : t.dim)
-                .child(pane.error || "Empty folder")
-            )
+          .when(items.length > 0, el =>
+            el
+              .child(
+                v_virtual_list(
+                  `ft-vlist-${side}`,
+                  items.length,
+                  26,
+                  idx => items[idx]?.key ?? String(idx),
+                  range => {
+                    const out = [];
+                    for (let i = range.start; i < range.end; i += 1) {
+                      out.push(this.renderVirtualRow(side, items[i], t));
+                    }
+                    return out;
+                  }
+                )
+                  .size_full()
+                  .track_scroll(this.listScroll[side])
+                  .on_item_click((key, cx) => this.handleRowClick(side, key, vis, cx))
+              )
+              .child(Scrollbar.vertical(`ft-vlist-${side}`).viewport_from_layout().absolute().inset_0())
+          )
+          .when(items.length === 0 && !pane.loading && !pane.error, el =>
+            el.child(div().p(12).text_size(11.5).text_color(t.dim).child("Empty folder"))
           )
       )
       .child(summaryBar);
@@ -2253,6 +2380,9 @@ export default class FileTransfer extends View {
       .id("ft-root")
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.handleKeyDown(e, cx))
+      .on_modifiers_changed((e, _cx) => {
+        this.currentModifiers = e.modifiers || {};
+      })
       .size_full()
       .min_h(0)
       .bg(t.background)

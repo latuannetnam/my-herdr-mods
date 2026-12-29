@@ -145,20 +145,52 @@ export function nextConflictName(filename, existingNamesSet) {
 
 export function sortEntries(entries, sortBy = "name", sortDir = "asc") {
   const dirMul = sortDir === "desc" ? -1 : 1;
-  return [...(entries || [])].sort((a, b) => {
-    const dirDiff = Number(Boolean(b?.dir)) - Number(Boolean(a?.dir));
-    if (dirDiff !== 0) return dirDiff;
+  const decorated = (entries || []).map((entry, idx) => {
+    const name = String(entry?.name || "");
+    return {
+      entry,
+      idx,
+      isDir: entry?.dir ? 1 : 0,
+      name,
+      lower: name.toLowerCase(),
+      size: Number(entry?.size) || 0,
+      mtime: Number(entry?.mtime) || 0
+    };
+  });
+  decorated.sort((a, b) => {
+    if (a.isDir !== b.isDir) return b.isDir - a.isDir;
     let cmp = 0;
     if (sortBy === "size") {
-      cmp = (Number(a?.size) || 0) - (Number(b?.size) || 0);
+      cmp = a.size - b.size;
     } else if (sortBy === "mtime") {
-      cmp = (Number(a?.mtime) || 0) - (Number(b?.mtime) || 0);
-    } else {
-      cmp = String(a?.name || "").localeCompare(String(b?.name || ""), undefined, { sensitivity: "base" });
+      cmp = a.mtime - b.mtime;
+    } else if (a.lower !== b.lower) {
+      cmp = a.lower < b.lower ? -1 : 1;
     }
     if (cmp !== 0) return cmp * dirMul;
-    return String(a?.name || "").localeCompare(String(b?.name || ""), undefined, { sensitivity: "base" });
+    if (a.lower !== b.lower) return a.lower < b.lower ? -1 : 1;
+    if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+    return a.idx - b.idx;
   });
+  return decorated.map(d => d.entry);
+}
+
+export function buildPaneListItems(vis, parent) {
+  const list = vis || [];
+  const items = [];
+  if (parent) {
+    items.push({ kind: "parent", key: "..parent.." });
+  }
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    items.push({
+      kind: "entry",
+      key: `e:${entry?.name ?? i}`,
+      entry,
+      visIndex: i
+    });
+  }
+  return items;
 }
 
 export function filterEntries(entries, query = "", showHidden = false) {

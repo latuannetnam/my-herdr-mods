@@ -12,6 +12,7 @@ import {
   nextConflictName,
   sortEntries,
   filterEntries,
+  buildPaneListItems,
   computeSelection,
   summarizeSelection,
   formatBytes,
@@ -227,4 +228,60 @@ test("main.js clears stale entries via switchPaneEndpoint and enables drive popu
   assert.match(src, /pane\.entries = \[\];/);
   assert.equal(src.includes('pane.endpoint === "local" && pane.drives.length > 0'), false);
   assert.equal(src.includes("pane.drives.length > 0"), true);
+});
+
+test("buildPaneListItems creates unique keys and avoids collision with .. or ..parent..", () => {
+  const vis = [
+    { name: "..", dir: false, size: 1 },
+    { name: "..parent..", dir: false, size: 2 },
+    { name: "alpha.txt", dir: false, size: 3 }
+  ];
+  const withParent = buildPaneListItems(vis, "/home");
+  assert.equal(withParent.length, 4);
+  assert.equal(withParent[0].kind, "parent");
+  assert.equal(withParent[0].key, "..parent..");
+  assert.deepEqual(
+    withParent.slice(1).map(x => x.key),
+    ["e:..", "e:..parent..", "e:alpha.txt"]
+  );
+  assert.equal(new Set(withParent.map(x => x.key)).size, withParent.length);
+
+  const withoutParent = buildPaneListItems(vis, null);
+  assert.equal(withoutParent.length, 3);
+  assert.equal(withoutParent[0].kind, "entry");
+});
+
+test("sortEntries sorts 5,000 entries quickly with directories first", () => {
+  const entries = [];
+  for (let i = 0; i < 5000; i += 1) {
+    entries.push({
+      name: `${i % 2 === 0 ? "File" : "file"}_${String(5000 - i).padStart(4, "0")}`,
+      dir: i % 10 === 0,
+      size: i * 17,
+      mtime: 1000 + i
+    });
+  }
+  const t0 = Date.now();
+  const sorted = sortEntries(entries, "name", "asc");
+  const elapsed = Date.now() - t0;
+  assert.equal(sorted.length, 5000);
+  assert.equal(sorted[0].dir, true);
+  assert.equal(sorted[499].dir, true);
+  assert.equal(sorted[500].dir, false);
+  assert.ok(elapsed < 500, `sortEntries(5000) took ${elapsed}ms`);
+});
+
+test("main.js virtualizes file lists cleanly with no handlers inside renderVirtualRow", () => {
+  const src = fs.readFileSync(new URL("./main.js", import.meta.url), "utf8");
+  assert.match(src, /v_virtual_list\(/);
+  assert.match(src, /Scrollbar\.vertical\(`ft-vlist-\$\{side\}`\)\.viewport_from_layout\(\)/);
+  assert.match(src, /this\.listScroll/);
+  const closeMatch = src.match(/close\(\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(closeMatch && closeMatch[0].includes("listScroll"), "close() must release listScroll handles");
+
+  const start = src.indexOf("renderVirtualRow(");
+  const end = src.indexOf("handleRowClick(");
+  assert.ok(start > 0 && end > start);
+  const body = src.slice(start, end);
+  assert.equal(/\.on_click\(|\.on_mouse_down\(|\.on_hover\(|cx\.notify\(/.test(body), false);
 });
