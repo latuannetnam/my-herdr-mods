@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { TransportRegistry } from "./daemon/transports.mjs";
 import { TransferQueue } from "./daemon/queue.mjs";
 
-export const DAEMON_VERSION = "1.0.0";
+export const DAEMON_VERSION = "1.1.0";
 const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
 
 function writeJson(res, status, obj) {

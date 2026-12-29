@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { Transform } from "node:stream";
+import zlib from "node:zlib";
 
 export const CHUNK_SIZE = 262144; // 256 KB
 
@@ -33,6 +34,33 @@ export function createHashCounterTransform(onBytes) {
 
 export const REMOTE_AGENT_PY = `
 import sys, os, json, hashlib, shutil, stat as pystat
+
+if sys.version_info[0] < 3:
+    sys.exit(1)
+
+if os.name == "nt":
+    import msvcrt, ctypes
+    for _s in (sys.stdin, sys.stdout):
+        try:
+            msvcrt.setmode(_s.fileno(), os.O_BINARY)
+        except OSError:
+            pass
+
+def win_drives():
+    if os.name != "nt":
+        return None
+    drives = []
+    try:
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        for i in range(26):
+            if mask & (1 << i):
+                drives.append(f"{chr(65 + i)}:\\\\")
+    except Exception:
+        for i in range(26):
+            root = f"{chr(65 + i)}:\\\\"
+            if os.path.exists(root):
+                drives.append(root)
+    return drives
 
 inp = sys.stdin.buffer
 out = sys.stdout.buffer
@@ -72,6 +100,8 @@ while True:
             reply({"ok": True, "path": os.path.expanduser("~")})
         elif op == "LIST":
             p = req.get("path") or os.path.expanduser("~")
+            if os.name == "nt" and len(p) == 2 and p[1] == ":":
+                p = p + "\\\\"
             hidden = bool(req.get("hidden", False))
             entries = []
             truncated = False
@@ -108,7 +138,11 @@ while True:
                         "link": is_link,
                         "targetDir": target_dir
                     })
-            reply({"ok": True, "path": os.path.abspath(p), "entries": entries, "truncated": truncated})
+            res_obj = {"ok": True, "path": os.path.abspath(p), "entries": entries, "truncated": truncated}
+            drives = win_drives()
+            if drives is not None:
+                res_obj["drives"] = drives
+            reply(res_obj)
         elif op == "STAT":
             p = req["path"]
             if not os.path.lexists(p):
@@ -143,7 +177,7 @@ while True:
                 with os.scandir(abs_dir) as it:
                     items = list(it)
                 for entry in items:
-                    if entry.is_symlink():
+                    if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
                         skipped_symlinks += 1
                         continue
                     rel_child = entry.name if not rel_dir else f"{rel_dir}/{entry.name}"
@@ -254,7 +288,7 @@ while True:
                 if written != size:
                     reply({"ok": False, "error": "Incomplete write"})
                     continue
-                if mode is not None and int(mode) > 0:
+                if os.name != "nt" and mode is not None and int(mode) > 0:
                     try:
                         os.chmod(part, int(mode))
                     except OSError:
@@ -583,17 +617,32 @@ EOF_WALK
 done
 `.trim();
 
-export function buildRemoteBootstrapCommand() {
-  const pyB64 = Buffer.from(REMOTE_AGENT_PY, "utf8").toString("base64");
+export function buildCompressedPythonArg() {
+  const zB64 = zlib.deflateSync(Buffer.from(REMOTE_AGENT_PY, "utf8"), { level: 9 }).toString("base64");
+  return `exec(__import__('zlib').decompress(__import__('base64').b64decode('${zB64}')))`;
+}
+
+export function buildRemoteBootstrapCandidates() {
+  const pyArg = buildCompressedPythonArg();
   const shB64 = Buffer.from(POSIX_SH_FALLBACK, "utf8").toString("base64");
-  return `command -v python3 >/dev/null 2>&1 && exec python3 -u -c "import base64;exec(base64.b64decode('${pyB64}'))" || exec sh -c "eval \\"\\$(printf '%s' '${shB64}' | base64 -d)\\""`;
+  return [
+    { id: "python3", command: `python3 -u -c "${pyArg}"` },
+    { id: "python", command: `python -u -c "${pyArg}"` },
+    { id: "py3", command: `py -3 -u -c "${pyArg}"` },
+    { id: "posix-sh", command: `exec sh -c "eval \\"\\$(printf '%s' '${shB64}' | base64 -d)\\""` }
+  ];
+}
+
+export function buildRemoteBootstrapCommand() {
+  return buildRemoteBootstrapCandidates()[0].command;
 }
 
 export class FramedChannel {
-  constructor(stdin, stdout, onClose) {
+  constructor(stdin, stdout, onClose, { resolveEofError } = {}) {
     this.stdin = stdin;
     this.stdout = stdout;
     this.onClose = onClose;
+    this.resolveEofError = resolveEofError;
     this.chunks = [];
     this.bufferedBytes = 0;
     this.ended = false;
@@ -634,9 +683,23 @@ export class FramedChannel {
     }
   }
 
+  async _eofError(defaultMsg) {
+    if (this.abortedErr) return this.abortedErr;
+    if (typeof this.resolveEofError === "function") {
+      try {
+        const resolved = await this.resolveEofError(defaultMsg);
+        if (resolved instanceof Error) return resolved;
+        if (resolved) return new Error(String(resolved));
+      } catch {
+        // fall through to default error message
+      }
+    }
+    return new Error(defaultMsg);
+  }
+
   _waitMore() {
     if (this.abortedErr) return Promise.reject(this.abortedErr);
-    if (this.ended) return Promise.reject(new Error("Remote channel closed unexpectedly"));
+    if (this.ended) return this._eofError("Remote channel closed unexpectedly").then(err => { throw err; });
     return new Promise((resolve, reject) => {
       this.waiter = () => {
         if (this.abortedErr) reject(this.abortedErr);
@@ -681,7 +744,7 @@ export class FramedChannel {
         offsetBefore += this.chunks[i].length;
       }
       if (this.ended) {
-        throw new Error("Remote channel closed before completing JSON line");
+        throw await this._eofError("Remote channel closed before completing JSON line");
       }
       await this._waitMore();
     }
@@ -734,7 +797,9 @@ export class FramedChannel {
       await this._writeLine(payload);
       const res = await this._readJsonLine();
       if (!res?.ok) {
-        throw new Error(res?.error || `Remote ${payload?.op || "request"} failed`);
+        const err = new Error(res?.error || `Remote ${payload?.op || "request"} failed`);
+        err.fromRemoteAgent = true;
+        throw err;
       }
       return res;
     });

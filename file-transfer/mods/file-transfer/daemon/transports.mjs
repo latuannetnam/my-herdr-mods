@@ -9,13 +9,34 @@ import {
   CHUNK_SIZE,
   REMOTE_AGENT_PY,
   FramedChannel,
-  buildRemoteBootstrapCommand,
+  buildCompressedPythonArg,
+  buildRemoteBootstrapCandidates,
   createHashCounterTransform
 } from "./framing.mjs";
 import { isWindowsPath, joinEndpointPath, parentEndpointPath } from "../helpers.js";
 
 export const HC_VIA_CHUNK_BYTES = 32 * 1024 * 1024; // 32 MiB
 const MAX_LIST_ENTRIES = 5000;
+const SSH_FATAL_ERROR_RE =
+  /Permission denied|Connection refused|Could not resolve hostname|Connection timed out|Host key verification failed|No route to host|Network is unreachable|Operation timed out|Connection reset|Broken pipe/i;
+
+export function parseSshTargetArgs(target) {
+  const raw = String(target || "").trim();
+  if (!raw) return [];
+  if (/^ssh:\/\//i.test(raw)) return [raw];
+  const m = raw.match(/^((?:[^@\s]+@)?)(\[[^\]]+\]|[^:\s]+):(\d+)$/);
+  if (!m) return [raw];
+  const userPart = m[1] || "";
+  const host = m[2].startsWith("[") && m[2].endsWith("]") ? m[2].slice(1, -1) : m[2];
+  const port = m[3];
+  return ["-p", port, `${userPart}${host}`];
+}
+
+function isSshTransportFailure(err) {
+  if (err?.exitCode === 255) return true;
+  const text = `${err?.stderr || ""}\n${err?.message || ""}`;
+  return SSH_FATAL_ERROR_RE.test(text);
+}
 
 function killProcessTree(proc) {
   if (!proc) return;
@@ -264,12 +285,15 @@ export class SshDualChannelTransport {
   constructor(machine, { spawnImpl = spawn } = {}) {
     this.machine = machine;
     this.spawnImpl = spawnImpl;
+    this.bootstrapCandidates = buildRemoteBootstrapCandidates();
+    this.selectedBootstrap = null;
     this.control = null;
     this.data = null;
   }
 
-  _spawnChannel(role) {
+  _spawnChannel(role, candidate = this.selectedBootstrap || this.bootstrapCandidates[0]) {
     const target = this.machine?.target || this.machine?.name;
+    const targetArgs = parseSshTargetArgs(target);
     const proc = this.spawnImpl(
       "ssh",
       [
@@ -280,8 +304,8 @@ export class SshDualChannelTransport {
         "ServerAliveInterval=15",
         "-o",
         "ServerAliveCountMax=3",
-        target,
-        buildRemoteBootstrapCommand()
+        ...targetArgs,
+        candidate.command
       ],
       {
         stdio: ["pipe", "pipe", "pipe"],
@@ -294,23 +318,67 @@ export class SshDualChannelTransport {
         stderrTail = (stderrTail + d.toString("utf8")).slice(-4096);
       });
     }
-    const state = { proc, channel: null, closed: false };
-    const channel = new FramedChannel(proc.stdin, proc.stdout, () => {
-      state.closed = true;
-      if (role === "control" && this.control === state) this.control = null;
-      if (role === "data" && this.data === state) this.data = null;
+    let exitInfo = null;
+    let resolveExit;
+    const closePromise = new Promise(resolve => {
+      resolveExit = info => {
+        if (exitInfo !== null) return;
+        exitInfo = info;
+        resolve(info);
+      };
     });
+    const state = { proc, channel: null, closed: false, candidate };
+    const channel = new FramedChannel(
+      proc.stdin,
+      proc.stdout,
+      () => {
+        state.closed = true;
+        if (role === "control" && this.control === state) this.control = null;
+        if (role === "data" && this.data === state) this.data = null;
+      },
+      {
+        resolveEofError: async defaultMsg => {
+          let info = exitInfo;
+          if (info === null) {
+            let timer;
+            info = await Promise.race([
+              closePromise,
+              new Promise(resolve => {
+                timer = setTimeout(() => resolve(null), 1500);
+                if (typeof timer.unref === "function") timer.unref();
+              })
+            ]);
+            if (timer) clearTimeout(timer);
+          }
+          const stderr = (info?.stderr ?? stderrTail).trim();
+          const code = info?.code ?? proc.exitCode ?? null;
+          const msg = stderr || (code !== null ? `SSH ${role} channel exited with code ${code}` : defaultMsg);
+          const err = new Error(msg);
+          if (code !== null) err.exitCode = code;
+          if (stderr) err.stderr = stderr;
+          err.bootstrapId = candidate.id;
+          return err;
+        }
+      }
+    );
     state.channel = channel;
     proc.on("close", code => {
+      const stderr = stderrTail.trim();
+      resolveExit({ code, stderr });
       if (!state.closed) {
         state.closed = true;
-        const msg = stderrTail.trim() || `SSH ${role} channel exited with code ${code}`;
-        channel.abort(new Error(msg));
+        const msg = stderr || `SSH ${role} channel exited with code ${code}`;
+        const err = new Error(msg);
+        if (code !== null && code !== undefined) err.exitCode = code;
+        if (stderr) err.stderr = stderr;
+        err.bootstrapId = candidate.id;
+        channel.abort(err);
         if (role === "control" && this.control === state) this.control = null;
         if (role === "data" && this.data === state) this.data = null;
       }
     });
     proc.on("error", err => {
+      resolveExit({ code: null, stderr: stderrTail.trim() });
       state.closed = true;
       channel.abort(err);
       if (role === "control" && this.control === state) this.control = null;
@@ -319,58 +387,98 @@ export class SshDualChannelTransport {
     return state;
   }
 
-  _getControl() {
-    if (!this.control || this.control.closed) {
-      this.control = this._spawnChannel("control");
+  _disposeControlState(state) {
+    if (!state) return;
+    if (this.control === state) this.control = null;
+    state.closed = true;
+    state.channel.abort(new Error("Control channel closed"));
+    killProcessTree(state.proc);
+  }
+
+  _getControl(candidate) {
+    if (!this.control || this.control.closed || (candidate && this.control.candidate?.id !== candidate.id)) {
+      if (this.control && candidate && this.control.candidate?.id !== candidate.id) {
+        this._disposeControlState(this.control);
+      }
+      this.control = this._spawnChannel("control", candidate || this.selectedBootstrap || this.bootstrapCandidates[0]);
     }
     return this.control.channel;
   }
 
   _getData() {
     if (!this.data || this.data.closed) {
-      this.data = this._spawnChannel("data");
+      this.data = this._spawnChannel("data", this.selectedBootstrap || this.bootstrapCandidates[0]);
     }
     return this.data.channel;
   }
 
+  async _requestControl(payload) {
+    if (this.selectedBootstrap) {
+      return this._getControl(this.selectedBootstrap).requestJson(payload);
+    }
+    let lastErr = null;
+    for (const candidate of this.bootstrapCandidates) {
+      const channel = this._getControl(candidate);
+      const state = this.control;
+      try {
+        const res = await channel.requestJson(payload);
+        this.selectedBootstrap = candidate;
+        return res;
+      } catch (err) {
+        if (err?.fromRemoteAgent) {
+          this.selectedBootstrap = candidate;
+          throw err;
+        }
+        this._disposeControlState(state);
+        if (isSshTransportFailure(err)) {
+          throw err;
+        }
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error("Failed to bootstrap remote transfer agent");
+  }
+
   async home() {
-    const res = await this._getControl().requestJson({ op: "HOME" });
+    const res = await this._requestControl({ op: "HOME" });
     return res.path;
   }
 
   async list(dirPath, showHidden = false) {
-    const res = await this._getControl().requestJson({
+    const res = await this._requestControl({
       op: "LIST",
       path: dirPath || "",
       hidden: Boolean(showHidden)
     });
-    return {
+    const out = {
       endpoint: this.machine.name,
       path: res.path,
       parent: parentEndpointPath(res.path),
       entries: res.entries || [],
       truncated: Boolean(res.truncated)
     };
+    if (Array.isArray(res.drives)) out.drives = res.drives;
+    return out;
   }
 
   async stat(targetPath) {
-    return this._getControl().requestJson({ op: "STAT", path: targetPath });
+    return this._requestControl({ op: "STAT", path: targetPath });
   }
 
   async walk(rootPath) {
-    return this._getControl().requestJson({ op: "WALK", path: rootPath });
+    return this._requestControl({ op: "WALK", path: rootPath });
   }
 
   async mkdir(dirPath) {
-    return this._getControl().requestJson({ op: "MKDIR", path: dirPath });
+    return this._requestControl({ op: "MKDIR", path: dirPath });
   }
 
   async rename(from, to) {
-    return this._getControl().requestJson({ op: "RENAME", from, to });
+    return this._requestControl({ op: "RENAME", from, to });
   }
 
   async remove(paths) {
-    return this._getControl().requestJson({ op: "DELETE", paths: paths || [] });
+    return this._requestControl({ op: "DELETE", paths: paths || [] });
   }
 
   streamGet(req, writableFactory, opts) {
@@ -407,16 +515,17 @@ export class HcViaTransport {
     this.machine = machine;
     this.execFileImpl = execFileImpl;
     this.spawnImpl = spawnImpl;
+    this.pyCandidates = [["python3"], ["python"], ["py", "-3"]];
+    this.pyCmd = null;
     this.aborted = false;
   }
 
-  _runOneShotPython(reqObj) {
-    const pyB64 = Buffer.from(REMOTE_AGENT_PY, "utf8").toString("base64");
-    const cmd = `import base64;exec(base64.b64decode('${pyB64}'))`;
+  _runOneShotWithPy(pyArgv, reqObj) {
+    const cmd = buildCompressedPythonArg();
     return new Promise((resolve, reject) => {
       const child = this.spawnImpl(
         "hc",
-        ["exec", "--on", this.machine.name, "--", "python3", "-u", "-c", cmd],
+        ["exec", "-i", "--on", this.machine.name, "--", ...pyArgv, "-u", "-c", cmd],
         { stdio: ["pipe", "pipe", "pipe"], windowsHide: true }
       );
       let stdout = "";
@@ -429,25 +538,54 @@ export class HcViaTransport {
       });
       child.on("error", reject);
       child.on("close", code => {
+        const firstLine = stdout.split(/\r?\n/).find(Boolean);
         if (code !== 0) {
-          reject(new Error(stderr.trim() || `hc exec exited with code ${code}`));
+          const err = new Error(stderr.trim() || `hc exec exited with code ${code}`);
+          err.exitCode = code;
+          if (stderr.trim()) err.stderr = stderr.trim();
+          reject(err);
           return;
         }
-        const firstLine = stdout.split(/\r?\n/).find(Boolean);
         if (!firstLine) {
-          reject(new Error("Empty response from hc exec remote agent"));
+          reject(new Error(stderr.trim() || "Empty response from hc exec remote agent"));
           return;
         }
         try {
           const parsed = JSON.parse(firstLine);
-          if (!parsed.ok) reject(new Error(parsed.error || "Remote hc exec op failed"));
-          else resolve(parsed);
+          if (!parsed.ok) {
+            const err = new Error(parsed.error || "Remote hc exec op failed");
+            err.fromRemoteAgent = true;
+            reject(err);
+          } else {
+            resolve(parsed);
+          }
         } catch (err) {
           reject(err);
         }
       });
       child.stdin.end(`${JSON.stringify(reqObj)}\n`);
     });
+  }
+
+  async _runOneShotPython(reqObj) {
+    if (this.pyCmd) {
+      return this._runOneShotWithPy(this.pyCmd, reqObj);
+    }
+    let lastErr = null;
+    for (const candidate of this.pyCandidates) {
+      try {
+        const res = await this._runOneShotWithPy(candidate, reqObj);
+        this.pyCmd = candidate;
+        return res;
+      } catch (err) {
+        if (err?.fromRemoteAgent) {
+          this.pyCmd = candidate;
+          throw err;
+        }
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error("No Python 3 interpreter found on remote machine");
   }
 
   async home() {
@@ -457,13 +595,15 @@ export class HcViaTransport {
 
   async list(dirPath, showHidden = false) {
     const res = await this._runOneShotPython({ op: "LIST", path: dirPath || "", hidden: Boolean(showHidden) });
-    return {
+    const out = {
       endpoint: this.machine.name,
       path: res.path,
       parent: parentEndpointPath(res.path),
       entries: res.entries || [],
       truncated: Boolean(res.truncated)
     };
+    if (Array.isArray(res.drives)) out.drives = res.drives;
+    return out;
   }
 
   stat(targetPath) {
@@ -498,6 +638,7 @@ export class HcViaTransport {
     const hash = offset === 0 ? crypto.createHash("sha256") : null;
     let cursor = offset;
 
+    const pyArgv = this.pyCmd || this.pyCandidates[0];
     try {
       while (cursor < totalSize) {
         if (this.aborted) throw new Error("Transfer aborted");
@@ -507,7 +648,7 @@ export class HcViaTransport {
         const buf = await new Promise((resolve, reject) => {
           const child = this.spawnImpl(
             "hc",
-            ["exec", "--on", this.machine.name, "--", "python3", "-c", pySlice, req.path, String(cursor), String(sliceLen)],
+            ["exec", "--on", this.machine.name, "--", ...pyArgv, "-c", pySlice, req.path, String(cursor), String(sliceLen)],
             { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
           );
           const chunks = [];
@@ -557,6 +698,7 @@ export class HcViaTransport {
     let sliceBytes = 0;
     let chunkIndex = 0;
 
+    const pyArgv = this.pyCmd || this.pyCandidates[0];
     const flushSlice = async isFirst => {
       if (sliceBytes === 0 && !isFirst) return;
       const payload = Buffer.concat(sliceChunks);
@@ -568,7 +710,7 @@ export class HcViaTransport {
       await new Promise((resolve, reject) => {
         const child = this.spawnImpl(
           "hc",
-          ["exec", "--on", this.machine.name, "--", "python3", "-c", pyWrite, req.partPath, append ? "1" : "0"],
+          ["exec", "-i", "--on", this.machine.name, "--", ...pyArgv, "-c", pyWrite, req.partPath, append ? "1" : "0"],
           { stdio: ["pipe", "pipe", "pipe"], windowsHide: true }
         );
         let stderr = "";
@@ -620,7 +762,7 @@ export class HcViaTransport {
       "  if h != exp:\n" +
       "    os.unlink(part)\n" +
       "    sys.stderr.write('SHA-256 mismatch'); sys.exit(2)\n" +
-      "if int(mode_s) > 0:\n" +
+      "if os.name != 'nt' and int(mode_s) > 0:\n" +
       "  try: os.chmod(part, int(mode_s))\n" +
       "  except OSError: pass\n" +
       "if int(mtime_s) > 0:\n" +
@@ -635,7 +777,7 @@ export class HcViaTransport {
           "--on",
           this.machine.name,
           "--",
-          "python3",
+          ...pyArgv,
           "-c",
           pyFinalize,
           req.partPath,

@@ -11,6 +11,8 @@ import {
   CHUNK_SIZE,
   REMOTE_AGENT_PY,
   POSIX_SH_FALLBACK,
+  buildCompressedPythonArg,
+  buildRemoteBootstrapCandidates,
   buildRemoteBootstrapCommand,
   createHashCounterTransform,
   FramedChannel
@@ -19,7 +21,8 @@ import {
   LocalTransport,
   SshDualChannelTransport,
   HcViaTransport,
-  TransportRegistry
+  TransportRegistry,
+  parseSshTargetArgs
 } from "./daemon/transports.mjs";
 import { TransferQueue } from "./daemon/queue.mjs";
 import { createDaemonClient } from "./daemon-client.js";
@@ -248,7 +251,8 @@ test("REMOTE_AGENT_PY handles real Python 3 binary framing, LIST/STAT/WALK, and 
     await assert.rejects(() => fs.stat(badPart));
     assert.equal(await fs.readFile(badTarget, "utf8"), "keep-intact");
     assert.equal(stderr, "");
-    assert.match(buildRemoteBootstrapCommand(), /command -v python3/);
+    assert.match(buildRemoteBootstrapCommand(), /^python3 -u -c "/);
+    assert.ok(buildRemoteBootstrapCommand().length < 5000);
   } finally {
     child.kill();
     await fs.rm(tmpDir, { recursive: true, force: true });
@@ -873,7 +877,7 @@ test("Daemon HTTP server enforces Bearer auth, supports full createDaemonClient 
   const daemon = await startDaemonServer({ lockfilePath, queueFilePath, idleTimeoutMs: 60_000 });
   try {
     const { port, token } = daemon.lockInfo;
-    assert.equal(DAEMON_VERSION, "1.0.0");
+    assert.equal(DAEMON_VERSION, "1.1.0");
 
     // 401 without Bearer token and with wrong token
     const unauth = await fetch(`http://127.0.0.1:${port}/health`);
@@ -1453,4 +1457,275 @@ test("ensureDaemon returns existing busy lockfile without spawning on HTTP 409 d
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("parseSshTargetArgs splits user@host:port and [ipv6]:port into ssh -p args", () => {
+  assert.deepEqual(parseSshTargetArgs("demo@192.0.2.10:2222"), ["-p", "2222", "demo@192.0.2.10"]);
+  assert.deepEqual(parseSshTargetArgs("192.0.2.10:2222"), ["-p", "2222", "192.0.2.10"]);
+  assert.deepEqual(parseSshTargetArgs("demo@[::1]:2222"), ["-p", "2222", "demo@::1"]);
+  assert.deepEqual(parseSshTargetArgs("[::1]:2222"), ["-p", "2222", "::1"]);
+  assert.deepEqual(parseSshTargetArgs("ssh://demo@remote-a:2222"), ["ssh://demo@remote-a:2222"]);
+  assert.deepEqual(parseSshTargetArgs("remote-a"), ["remote-a"]);
+  assert.deepEqual(parseSshTargetArgs("2001:db8::1"), ["2001:db8::1"]);
+});
+
+test("buildRemoteBootstrapCandidates produces compact space-free Python commands", () => {
+  const pyArg = buildCompressedPythonArg();
+  assert.equal(/\s/.test(pyArg), false, "Python -c argument must contain no whitespace");
+  const candidates = buildRemoteBootstrapCandidates();
+  assert.deepEqual(candidates.map(c => c.id), ["python3", "python", "py3", "posix-sh"]);
+  for (const c of candidates.slice(0, 3)) {
+    assert.ok(c.command.length < 5000, `${c.id} command too long: ${c.command.length}`);
+  }
+});
+
+function makeMockProc({ cmd, args, onSpawn }) {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const proc = {
+    pid: Math.floor(Math.random() * 10000) + 1000,
+    cmd,
+    args,
+    stdin,
+    stdout,
+    stderr,
+    exitCode: null,
+    killed: false,
+    listeners: new Map(),
+    on(ev, fn) {
+      if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+      this.listeners.get(ev).push(fn);
+      return this;
+    },
+    off(ev, fn) {
+      const arr = this.listeners.get(ev) || [];
+      this.listeners.set(ev, arr.filter(x => x !== fn));
+      return this;
+    },
+    emit(ev, ...a) {
+      for (const fn of this.listeners.get(ev) || []) fn(...a);
+    },
+    kill() {
+      this.killed = true;
+      if (this.exitCode === null) this.exitCode = 0;
+      stdin.end();
+      stdout.end();
+      stderr.end();
+      this.emit("close", this.exitCode);
+    }
+  };
+  if (onSpawn) onSpawn(proc);
+  return proc;
+}
+
+test("SshDualChannelTransport falls back python3 -> python, caches candidate, and forwards drives", async () => {
+  const spawned = [];
+  const spawnImpl = (cmd, args) =>
+    makeMockProc({
+      cmd,
+      args,
+      onSpawn: proc => {
+        spawned.push(proc);
+        const remoteCmd = args[args.length - 1];
+        if (remoteCmd.startsWith("python3 ")) {
+          queueMicrotask(() => {
+            proc.stderr.write("python3: not found\n");
+            proc.exitCode = 1;
+            proc.stdout.end();
+            proc.stderr.end();
+            proc.emit("close", 1);
+          });
+          return;
+        }
+        proc.stdin.on("data", d => {
+          const req = JSON.parse(d.toString("utf8").trim());
+          if (req.op === "LIST") {
+            proc.stdout.write(
+              JSON.stringify({
+                ok: true,
+                path: "C:\\Users\\demo",
+                entries: [],
+                truncated: false,
+                drives: ["C:\\", "D:\\"]
+              }) + "\n"
+            );
+          } else if (req.op === "HOME") {
+            proc.stdout.write(JSON.stringify({ ok: true, path: "C:\\Users\\demo" }) + "\n");
+          } else if (req.op === "GET") {
+            const payload = Buffer.from("abc");
+            proc.stdout.write(JSON.stringify({ ok: true, size: payload.length, mtime: 1000, mode: 420 }) + "\n");
+            proc.stdout.write(payload);
+            proc.stdout.write(JSON.stringify({ ok: true, sha256: sha256Hex(payload) }) + "\n");
+          }
+        });
+      }
+    });
+
+  const transport = new SshDualChannelTransport({ name: "remote-win", target: "demo@192.0.2.10:2222" }, { spawnImpl });
+  const listRes = await transport.list("", false);
+  assert.deepEqual(listRes.drives, ["C:\\", "D:\\"]);
+  assert.equal(listRes.path, "C:\\Users\\demo");
+  // Parsed -p 2222 demo@192.0.2.10
+  assert.ok(spawned[0].args.includes("-p"));
+  assert.ok(spawned[0].args.includes("2222"));
+  assert.ok(spawned[0].args.includes("demo@192.0.2.10"));
+  assert.equal(spawned.length, 2); // python3 failed, python succeeded
+
+  // Subsequent control call reuses cached python channel
+  assert.equal(await transport.home(), "C:\\Users\\demo");
+  assert.equal(spawned.length, 2);
+
+  // Data channel uses cached python bootstrap directly
+  const got = [];
+  await transport.streamGet(
+    { path: "C:\\Users\\demo\\a.bin", offset: 0 },
+    () =>
+      new Writable({
+        write(c, _e, cb) {
+          got.push(Buffer.from(c));
+          cb();
+        }
+      })
+  );
+  assert.equal(Buffer.concat(got).toString("utf8"), "abc");
+  assert.equal(spawned.length, 3);
+  assert.match(spawned[2].args[spawned[2].args.length - 1], /^python -u -c "/);
+  await transport.close();
+});
+
+test("SshDualChannelTransport surfaces real stderr on early EOF and does not retry on exit 255 or remote agent errors", async () => {
+  const spawned255 = [];
+  const t255 = new SshDualChannelTransport(
+    { name: "remote-win", target: "remote-win" },
+    {
+      spawnImpl: (cmd, args) =>
+        makeMockProc({
+          cmd,
+          args,
+          onSpawn: proc => {
+            spawned255.push(proc);
+            queueMicrotask(() => {
+              proc.stderr.write("Permission denied (publickey).\n");
+              proc.stdout.end();
+              proc.stderr.end();
+              proc.exitCode = 255;
+              proc.emit("close", 255);
+            });
+          }
+        })
+    }
+  );
+  await assert.rejects(() => t255.home(), /Permission denied \(publickey\)\./);
+  assert.equal(spawned255.length, 1);
+
+  const spawnedAgentErr = [];
+  const tAgent = new SshDualChannelTransport(
+    { name: "remote-win", target: "remote-win" },
+    {
+      spawnImpl: (cmd, args) =>
+        makeMockProc({
+          cmd,
+          args,
+          onSpawn: proc => {
+            spawnedAgentErr.push(proc);
+            proc.stdin.on("data", () => {
+              proc.stdout.write(JSON.stringify({ ok: false, error: "FileNotFoundError: nope" }) + "\n");
+            });
+          }
+        })
+    }
+  );
+  await assert.rejects(() => tAgent.list("C:\\missing"), /FileNotFoundError: nope/);
+  assert.equal(spawnedAgentErr.length, 1);
+  await tAgent.close();
+});
+
+test("REMOTE_AGENT_PY on Windows returns drives on LIST and normalizes bare drive root", async t => {
+  if (process.platform !== "win32") {
+    t.skip("Windows-specific REMOTE_AGENT_PY test");
+    return;
+  }
+  const pyCheck = spawnSync("python", ["--version"], { encoding: "utf8" });
+  if (pyCheck.status !== 0) {
+    t.skip("python not installed on PATH");
+    return;
+  }
+  const child = spawn("python", ["-u", "-c", REMOTE_AGENT_PY], { stdio: ["pipe", "pipe", "pipe"] });
+  try {
+    const channel = new FramedChannel(child.stdin, child.stdout);
+    const res = await channel.requestJson({ op: "LIST", path: "C:", hidden: false });
+    assert.equal(res.ok, true);
+    assert.equal(res.path, "C:\\");
+    assert.ok(Array.isArray(res.drives) && res.drives.length > 0);
+    assert.ok(res.drives.some(d => d.toUpperCase() === "C:\\"));
+  } finally {
+    child.kill();
+  }
+});
+
+test("HcViaTransport passes -i for stdin commands and falls back from python3 to python", async () => {
+  const calls = [];
+  const transport = new HcViaTransport(
+    { name: "remote-via", target: "remote-via", via: true },
+    {
+      spawnImpl: (cmd, args) => {
+        calls.push({ cmd, args });
+        return makeMockProc({
+          cmd,
+          args,
+          onSpawn: proc => {
+            if (args.includes("python3")) {
+              queueMicrotask(() => {
+                proc.stderr.write("python3: command not found\n");
+                proc.exitCode = 127;
+                proc.stdout.end();
+                proc.stderr.end();
+                proc.emit("close", 127);
+              });
+              return;
+            }
+            if (!args.includes("-i")) {
+              queueMicrotask(() => {
+                proc.stdout.write(sha256Hex(Buffer.from("hi")) + "\n");
+                proc.exitCode = 0;
+                proc.stdout.end();
+                proc.emit("close", 0);
+              });
+              return;
+            }
+            const stdinChunks = [];
+            proc.stdin.on("data", d => stdinChunks.push(d));
+            proc.stdin.on("end", () => {
+              const raw = Buffer.concat(stdinChunks).toString("utf8").trim();
+              if (raw.startsWith("{")) {
+                const req = JSON.parse(raw);
+                if (req.op === "HOME") {
+                  proc.stdout.write(JSON.stringify({ ok: true, path: "/home/demo" }) + "\n");
+                }
+              }
+              proc.exitCode = 0;
+              proc.stdout.end();
+              proc.emit("close", 0);
+            });
+          }
+        });
+      }
+    }
+  );
+
+  assert.equal(await transport.home(), "/home/demo");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].args.includes("-i"), true);
+  assert.equal(calls[1].args.includes("-i"), true);
+  assert.equal(calls[1].args.includes("python"), true);
+
+  const putRes = await transport.streamPut(
+    { path: "/home/demo/hi.txt", partPath: "/home/demo/hi.txt.herdr-part", offset: 0, size: 2, mtime: 1000, mode: 0o644 },
+    Readable.from([Buffer.from("hi")]),
+    { computeSha256: true }
+  );
+  assert.equal(putRes.ok, true);
+  assert.equal(calls[2].args.includes("-i"), true);
+  assert.equal(calls[2].args.includes("python"), true);
 });

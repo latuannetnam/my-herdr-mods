@@ -219,3 +219,12 @@ test("filterVisibleSelectedEntries and resolveTransferActionVisual handle filter
     label: "← Send to Local (1)"
   });
 });
+
+test("main.js clears stale entries via switchPaneEndpoint and enables drive popup for remote Windows hosts", () => {
+  const src = fs.readFileSync(new URL("./main.js", import.meta.url), "utf8");
+  assert.match(src, /switchPaneEndpoint\(side, nextEndpoint, nextPath = ""\)/);
+  assert.match(src, /pane\.drives = \[\];/);
+  assert.match(src, /pane\.entries = \[\];/);
+  assert.equal(src.includes('pane.endpoint === "local" && pane.drives.length > 0'), false);
+  assert.equal(src.includes("pane.drives.length > 0"), true);
+});

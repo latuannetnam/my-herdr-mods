@@ -308,16 +308,34 @@ export default class FileTransfer extends View {
     }
   }
 
+  switchPaneEndpoint(side, nextEndpoint, nextPath = "") {
+    const pane = this.panes[side];
+    pane.endpoint = nextEndpoint;
+    pane.path = nextPath;
+    pane.parent = null;
+    pane.drives = [];
+    pane.entries = [];
+    pane.truncated = false;
+    pane.selected = new Set();
+    pane.anchorIndex = null;
+    pane.error = null;
+  }
+
   async consumePendingLaunch(cx) {
     const launch = shared("file-transfer.launch");
     if (!launch || typeof launch !== "object" || !launch.ts || launch.ts <= this.lastLaunchTs) return;
     this.lastLaunchTs = launch.ts;
     const side = launch.side === "right" ? "right" : "left";
     const pane = this.panes[side];
-    pane.endpoint = launch.endpoint || "local";
-    pane.path = this.normalizeSpacePath(pane.endpoint, launch.path || "");
-    pane.selected = new Set();
-    pane.anchorIndex = null;
+    const nextEndpoint = launch.endpoint || "local";
+    const nextPath = this.normalizeSpacePath(nextEndpoint, launch.path || "");
+    if (pane.endpoint !== nextEndpoint) {
+      this.switchPaneEndpoint(side, nextEndpoint, nextPath);
+    } else {
+      pane.path = nextPath;
+      pane.selected = new Set();
+      pane.anchorIndex = null;
+    }
     this.activeSide = side;
     this.persistPaneState();
     if (this.client && this.mode !== "mini") {
@@ -350,10 +368,13 @@ export default class FileTransfer extends View {
     const resolvedPath = this.normalizeSpacePath(targetEndpoint, rawPath);
 
     const pane = this.panes[side];
-    pane.endpoint = targetEndpoint;
-    pane.path = resolvedPath;
-    pane.selected = new Set();
-    pane.anchorIndex = null;
+    if (pane.endpoint !== targetEndpoint) {
+      this.switchPaneEndpoint(side, targetEndpoint, resolvedPath);
+    } else {
+      pane.path = resolvedPath;
+      pane.selected = new Set();
+      pane.anchorIndex = null;
+    }
     this.activeSide = side;
     this.persistPaneState();
     await this.refreshPane(side, cx, true);
@@ -885,9 +906,7 @@ export default class FileTransfer extends View {
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => {
           const targetSide = this.panes.left.endpoint === "local" ? "right" : this.activeSide;
-          this.panes[targetSide].endpoint = m.name;
-          this.panes[targetSide].path = "";
-          this.panes[targetSide].selected = new Set();
+          this.switchPaneEndpoint(targetSide, m.name);
           cx.spawn(async cx2 => this.refreshPane(targetSide, cx2));
         })
         .child(div().size(6).flex_none().rounded(3).bg(m.state === "connected" ? t.done : t.dim))
@@ -1133,9 +1152,7 @@ export default class FileTransfer extends View {
                 .bg(pane.endpoint === "local" ? t.selected : t.popover)
                 .hover(s => s.bg(t.hover))
                 .on_click((_e, cx) => {
-                  pane.endpoint = "local";
-                  pane.path = "";
-                  pane.selected = new Set();
+                  this.switchPaneEndpoint(side, "local");
                   this.openPopup = null;
                   cx.spawn(async cx2 => this.refreshPane(side, cx2));
                 })
@@ -1156,9 +1173,7 @@ export default class FileTransfer extends View {
                   .bg(pane.endpoint === m.name ? t.selected : t.popover)
                   .hover(s => s.bg(t.hover))
                   .on_click((_e, cx) => {
-                    pane.endpoint = m.name;
-                    pane.path = "";
-                    pane.selected = new Set();
+                    this.switchPaneEndpoint(side, m.name);
                     this.openPopup = null;
                     cx.spawn(async cx2 => this.refreshPane(side, cx2));
                   })
@@ -1219,7 +1234,7 @@ export default class FileTransfer extends View {
 
     const driveLabel = isWindowsPath(pane.path) && /^[A-Za-z]:/.test(pane.path) ? `${pane.path.slice(0, 2)} ▾` : "Drive ▾";
     const drivePopup =
-      pane.endpoint === "local" && pane.drives.length > 0
+      pane.drives.length > 0
         ? Popup.new(
             `ft-drive-popup-${side}`,
             h_flex()
