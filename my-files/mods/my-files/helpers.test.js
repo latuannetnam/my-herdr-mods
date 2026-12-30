@@ -36,7 +36,20 @@ import {
   checkFileTransferInstalled,
   shouldRecheckFileTransferPresence,
   buildTransferLaunchPayload,
-  findActiveSpaceTransferTab
+  findActiveSpaceTransferTab,
+  POSIX_EDITOR_PROBE_SCRIPT,
+  WINDOWS_EDITOR_PROBE_SCRIPT,
+  tokenizeEditorSpec,
+  isGuiEditorCommand,
+  parsePosixEditorProbeOutput,
+  parseWindowsEditorProbeOutput,
+  discoverHostEditors,
+  selectPreferredEditor,
+  normalizeHostFilePath,
+  dirnameForHostPath,
+  buildHcEditorRunArgs,
+  isEditableFileView,
+  isSwapOrTempWatchPath
 } from "./helpers.js";
 
 test("isMarkdownPath detects md, markdown, mdx case-insensitively", () => {
@@ -697,4 +710,296 @@ test("isDaemonStaleOrUnreachableError distinguishes stale/dead daemon errors fro
   );
   assert.equal(isDaemonStaleOrUnreachableError(new TypeError("fetch failed")), true);
   assert.equal(isDaemonStaleOrUnreachableError(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })), true);
+});
+
+test("tokenizeEditorSpec handles Windows backslash paths with spaces and POSIX quoting", () => {
+  assert.deepEqual(tokenizeEditorSpec("   ", { isWindows: false }), null);
+  assert.deepEqual(
+    tokenizeEditorSpec('"C:\\Program Files\\Neovim\\bin\\nvim.exe" --clean -u "C:\\Users\\demo\\init.lua"', { isWindows: true }),
+    {
+      command: "C:\\Program Files\\Neovim\\bin\\nvim.exe",
+      args: ["--clean", "-u", "C:\\Users\\demo\\init.lua"]
+    }
+  );
+  assert.deepEqual(
+    tokenizeEditorSpec("C:\\Users\\demo\\bin\\nvim.exe +10", { isWindows: true }),
+    { command: "C:\\Users\\demo\\bin\\nvim.exe", args: ["+10"] }
+  );
+  assert.deepEqual(
+    tokenizeEditorSpec('"/opt/homebrew/bin/nvim" -u \'NONE\' --no\\ plugin', { isWindows: false }),
+    { command: "/opt/homebrew/bin/nvim", args: ["-u", "NONE", "--no plugin"] }
+  );
+});
+
+test("isGuiEditorCommand rejects GUI editors and allows TUI editors including emacs -nw", () => {
+  for (const gui of [
+    "code",
+    "code.exe",
+    "C:\\Users\\demo\\AppData\\Local\\Programs\\cursor\\Cursor.exe",
+    "subl",
+    "notepad.exe",
+    "notepad++",
+    "gvim",
+    "mvim",
+    "neovide",
+    "nvim-qt",
+    "open",
+    "xdg-open",
+    "rundll32",
+    "zed",
+    "emacs"
+  ]) {
+    assert.equal(isGuiEditorCommand(gui, []), true, `expected GUI: ${gui}`);
+  }
+  assert.equal(isGuiEditorCommand("code", ["--wait"]), true);
+  assert.equal(isGuiEditorCommand("emacs", ["-nw"]), false);
+  assert.equal(isGuiEditorCommand("emacsclient", ["-t"]), false);
+  assert.equal(isGuiEditorCommand("emacsclient", ["--tty"]), false);
+  for (const tui of ["nvim", "hx", "helix", "micro", "edit", "edit.exe", "vim", "nano", "vi", "kak"]) {
+    assert.equal(isGuiEditorCommand(tui, []), false, `expected TUI: ${tui}`);
+  }
+});
+
+test("parsePosixEditorProbeOutput detects macOS/Linux priority, filters GUI VISUAL/EDITOR, and handles emacs -nw", () => {
+  const macOut = [
+    "OS=Darwin",
+    "VISUAL=code --wait",
+    "EDITOR=vim -u NONE",
+    "FOUND=nvim\t/opt/homebrew/bin/nvim",
+    "FOUND=vim\t/usr/bin/vim",
+    "FOUND=nano\t/usr/bin/nano",
+    "FOUND=vi\t/usr/bin/vi",
+    "FOUND=emacs\t/usr/bin/emacs",
+    "FOUND=hx\t/opt/homebrew/bin/hx",
+    "FOUND=helix\t/usr/local/bin/helix"
+  ].join("\n");
+  const parsed = parsePosixEditorProbeOutput(macOut);
+  assert.equal(parsed.hostOs, "macos");
+  // GUI VISUAL=code skipped; EDITOR=vim resolved to FOUND path & promoted first without duplication; bare emacs excluded; helix deduped with hx.
+  assert.deepEqual(
+    parsed.editors.map((e) => [e.id, e.command, e.args, e.source]),
+    [
+      ["vim", "/usr/bin/vim", ["-u", "NONE"], "env"],
+      ["nvim", "/opt/homebrew/bin/nvim", [], "detected"],
+      ["hx", "/opt/homebrew/bin/hx", [], "detected"],
+      ["nano", "/usr/bin/nano", [], "detected"],
+      ["vi", "/usr/bin/vi", [], "detected"]
+    ]
+  );
+
+  const linuxEmacs = [
+    "OS=Linux",
+    "VISUAL=emacs -nw",
+    "EDITOR=",
+    "FOUND=emacs\t/usr/bin/emacs",
+    "FOUND=nano\t/usr/bin/nano"
+  ].join("\n");
+  const emacsParsed = parsePosixEditorProbeOutput(linuxEmacs);
+  assert.equal(emacsParsed.hostOs, "linux");
+  assert.deepEqual(
+    emacsParsed.editors.map((e) => [e.id, e.command, e.args, e.source]),
+    [
+      ["env:emacs", "/usr/bin/emacs", ["-nw"], "env"],
+      ["nano", "/usr/bin/nano", [], "detected"]
+    ]
+  );
+
+  const customEnv = [
+    "OS=Linux",
+    "VISUAL=/usr/local/bin/kak",
+    "EDITOR=",
+    "FOUND=vi\t/usr/bin/vi"
+  ].join("\n");
+  const customParsed = parsePosixEditorProbeOutput(customEnv);
+  assert.equal(customParsed.editors[0].id, "env:kak");
+  assert.equal(customParsed.editors[0].command, "/usr/local/bin/kak");
+  assert.equal(customParsed.editors[0].label, "kak");
+});
+
+test("parseWindowsEditorProbeOutput orders Windows TUI editors, wraps Git usr/bin with env UTF-8, and ignores GUI EDITOR", () => {
+  const envExe = "C:\\Program Files\\Git\\usr\\bin\\env.exe";
+  const winJson = JSON.stringify({
+    os: "Windows",
+    visual: "notepad.exe",
+    editor: "C:\\Program Files\\Git\\usr\\bin\\nano.exe",
+    found: [
+      { id: "edit", path: "C:\\WINDOWS\\system32\\edit.exe" },
+      { id: "vim", path: "C:\\Program Files\\Git\\usr\\bin\\vim.exe", envPath: envExe },
+      { id: "nano", path: "C:\\Program Files\\Git\\usr\\bin\\nano.exe", envPath: envExe }
+    ]
+  });
+  const parsed = parseWindowsEditorProbeOutput(winJson);
+  assert.equal(parsed.hostOs, "windows");
+  assert.deepEqual(
+    parsed.editors.map((e) => [e.id, e.label, e.command, e.args, e.source]),
+    [
+      ["nano", "Nano", envExe, ["LANG=C.UTF-8", "LC_ALL=C.UTF-8", "C:\\Program Files\\Git\\usr\\bin\\nano.exe"], "env"],
+      ["edit", "Microsoft Edit", "C:\\WINDOWS\\system32\\edit.exe", [], "detected"],
+      ["vim", "Vim", envExe, ["LANG=C.UTF-8", "LC_ALL=C.UTF-8", "C:\\Program Files\\Git\\usr\\bin\\vim.exe"], "detected"]
+    ]
+  );
+  assert.equal(selectPreferredEditor(parsed.editors, "vim")?.id, "vim");
+  assert.equal(selectPreferredEditor(parsed.editors, "missing")?.id, "nano");
+  assert.equal(selectPreferredEditor([], "vim"), null);
+});
+
+test("discoverHostEditors handles local Windows, WSL, remote POSIX, missing sh, and Git Bash exit 86", async () => {
+  assert.match(POSIX_EDITOR_PROBE_SCRIPT, /exit 86/);
+  assert.match(WINDOWS_EDITOR_PROBE_SCRIPT, /UTF8Encoding/);
+
+  // 1. Local Windows (non-WSL) calls PowerShell directly.
+  const localWinCalls = [];
+  const localWinRes = await discoverHostEditors({
+    on: null,
+    platform: "windows",
+    wsl: false,
+    execFn: async (cmd, args, opts) => {
+      localWinCalls.push({ cmd, args, opts });
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          os: "Windows",
+          visual: "",
+          editor: "",
+          found: [{ id: "edit", path: "C:\\WINDOWS\\system32\\edit.exe" }]
+        }),
+        stderr: ""
+      };
+    }
+  });
+  assert.equal(localWinCalls.length, 1);
+  assert.equal(localWinCalls[0].cmd, "powershell");
+  assert.equal(localWinCalls[0].opts.timeout, 10000);
+  assert.equal(localWinRes.hostOs, "windows");
+  assert.equal(localWinRes.editors[0].id, "edit");
+
+  // 2. Local WSL calls sh (not PowerShell).
+  const wslCalls = [];
+  const wslRes = await discoverHostEditors({
+    on: null,
+    platform: "windows",
+    wsl: true,
+    execFn: async (cmd) => {
+      wslCalls.push(cmd);
+      return { code: 0, stdout: "OS=Linux\nVISUAL=\nEDITOR=\nFOUND=nvim\t/usr/bin/nvim\n", stderr: "" };
+    }
+  });
+  assert.deepEqual(wslCalls, ["sh"]);
+  assert.equal(wslRes.hostOs, "linux");
+
+  // 3. Remote Windows without sh falls back to PowerShell.
+  const missingShCalls = [];
+  const missingShRes = await discoverHostEditors({
+    on: "remote-win",
+    platform: "linux",
+    execFn: async (cmd, _args, opts) => {
+      missingShCalls.push({ cmd, on: opts.on });
+      if (cmd === "sh") throw new Error("cannot start sh: program not found");
+      return {
+        code: 0,
+        stdout: JSON.stringify({ os: "Windows", found: [{ id: "nano", path: "C:\\Program Files\\Git\\usr\\bin\\nano.exe" }] }),
+        stderr: ""
+      };
+    }
+  });
+  assert.deepEqual(missingShCalls, [
+    { cmd: "sh", on: "remote-win" },
+    { cmd: "powershell", on: "remote-win" }
+  ]);
+  assert.equal(missingShRes.hostOs, "windows");
+
+  // 4. Remote Windows with Git Bash sh returning exit 86 falls back to PowerShell.
+  const gitBashCalls = [];
+  const gitBashRes = await discoverHostEditors({
+    on: "remote-win",
+    platform: "macos",
+    execFn: async (cmd) => {
+      gitBashCalls.push(cmd);
+      if (cmd === "sh") return { code: 86, stdout: "", stderr: "" };
+      return {
+        code: 0,
+        stdout: JSON.stringify({ os: "Windows", found: [{ id: "vim", path: "C:\\Program Files\\Git\\usr\\bin\\vim.exe" }] }),
+        stderr: ""
+      };
+    }
+  });
+  assert.deepEqual(gitBashCalls, ["sh", "powershell"]);
+  assert.equal(gitBashRes.editors[0].id, "vim");
+
+  // 5. Non-zero non-86 sh error rejects cleanly.
+  await assert.rejects(
+    () => discoverHostEditors({
+      on: "remote-a",
+      execFn: async () => ({ code: 2, stdout: "", stderr: "probe denied" })
+    }),
+    /probe denied/
+  );
+});
+
+test("normalizeHostFilePath, dirnameForHostPath, and buildHcEditorRunArgs handle Windows, UNC, and POSIX paths", () => {
+  assert.equal(normalizeHostFilePath("C:/Users/demo/My Project (2026)//note's.md"), "C:\\Users\\demo\\My Project (2026)\\note's.md");
+  assert.equal(dirnameForHostPath("C:\\Users\\demo\\My Project (2026)\\note's.md"), "C:\\Users\\demo\\My Project (2026)");
+  assert.equal(dirnameForHostPath("C:\\README.md"), "C:\\");
+  assert.equal(normalizeHostFilePath("\\\\srv\\share\\\\dir\\a.txt"), "\\\\srv\\share\\dir\\a.txt");
+  assert.equal(dirnameForHostPath("\\\\srv\\share\\file.txt"), "\\\\srv\\share");
+  assert.equal(normalizeHostFilePath("/home/demo//docs/a\\b.md"), "/home/demo/docs/a\\b.md");
+  assert.equal(dirnameForHostPath("/home/demo/docs/a.md"), "/home/demo/docs");
+  assert.equal(dirnameForHostPath("/README.md"), "/");
+  assert.equal(dirnameForHostPath("README.md", "/home/demo"), "/home/demo");
+  assert.equal(normalizeHostFilePath("bad\0path"), "");
+  assert.equal(normalizeHostFilePath("bad\npath"), "");
+
+  assert.deepEqual(
+    buildHcEditorRunArgs({
+      on: "remote-a",
+      cwd: "/home/demo/project",
+      editor: { command: "/usr/bin/vim", args: ["-u", "NONE"] },
+      filePath: "/home/demo/project/notes.md"
+    }),
+    [
+      "run", "--json", "--no-parent", "--rm", "--bg",
+      "--on", "remote-a",
+      "--cwd", "/home/demo/project",
+      "--",
+      "/usr/bin/vim", "-u", "NONE", "/home/demo/project/notes.md"
+    ]
+  );
+
+  assert.deepEqual(
+    buildHcEditorRunArgs({
+      on: null,
+      cwd: "C:\\",
+      editor: { command: "C:\\Program Files\\Git\\usr\\bin\\nano.exe", args: [] },
+      filePath: "C:\\README.md"
+    }),
+    [
+      "run", "--json", "--no-parent", "--rm", "--bg",
+      "--cwd", "C:\\",
+      "--",
+      "C:\\Program Files\\Git\\usr\\bin\\nano.exe", "C:\\README.md"
+    ]
+  );
+
+  assert.throws(() => buildHcEditorRunArgs({ editor: null, filePath: "/tmp/a" }));
+  assert.throws(() => buildHcEditorRunArgs({ editor: { command: "vi" }, filePath: "bad\0file" }));
+});
+
+test("isEditableFileView and isSwapOrTempWatchPath filter non-editable views and editor swap files", () => {
+  assert.equal(isEditableFileView({ file: null }), false);
+  assert.equal(isEditableFileView({ file: "pic.png", isImage: true }), false);
+  assert.equal(isEditableFileView({ file: "bin.dat", isBinaryFile: true }), false);
+  assert.equal(isEditableFileView({ file: "gone.txt", fileError: "This file is no longer available" }), false);
+
+  assert.equal(isEditableFileView({ file: "README.md" }), true);
+  assert.equal(isEditableFileView({ file: "huge.log", fileError: "Cannot preview this file (binary, too large, or unreadable)" }), true);
+  assert.equal(isEditableFileView({ file: null, linkedMarkdownReturn: { file: "index.html" } }), true);
+
+  assert.equal(isSwapOrTempWatchPath("/home/demo/.notes.md.swp"), true);
+  assert.equal(isSwapOrTempWatchPath("C:\\Users\\demo\\a.swo"), true);
+  assert.equal(isSwapOrTempWatchPath("/home/demo/notes.md~"), true);
+  assert.equal(isSwapOrTempWatchPath("/home/demo/.#notes.md"), true);
+  assert.equal(isSwapOrTempWatchPath("/home/demo/#notes.md#"), true);
+  assert.equal(isSwapOrTempWatchPath("C:\\Users\\demo\\file.tmp"), true);
+  assert.equal(isSwapOrTempWatchPath("/home/demo/notes.md"), false);
+  assert.equal(isSwapOrTempWatchPath("C:\\Users\\demo\\swap.js"), false);
 });

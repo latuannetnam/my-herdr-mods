@@ -843,3 +843,536 @@ export function isDaemonStaleOrUnreachableError(err) {
   if (typeof err.status === "number" && err.status > 0) return false;
   return true;
 }
+
+export const POSIX_EDITOR_PROBE_SCRIPT = [
+  'u=$(uname -s 2>/dev/null || true)',
+  'case "$u" in MINGW*|MSYS*|CYGWIN*) exit 86;; esac',
+  '[ "${OS:-}" = "Windows_NT" ] && exit 86',
+  'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/opt/local/bin"',
+  'export PATH',
+  "printf 'OS=%s\\n' \"$u\"",
+  "printf 'VISUAL=%s\\n' \"${VISUAL:-}\"",
+  "printf 'EDITOR=%s\\n' \"${EDITOR:-}\"",
+  'for c in nvim hx helix micro vim nano vi emacs; do',
+  '  p=$(command -v "$c" 2>/dev/null || true)',
+  '  if [ -n "$p" ] && [ -x "$p" ]; then',
+  "    printf 'FOUND=%s\\t%s\\n' \"$c\" \"$p\"",
+  '  fi',
+  'done'
+].join("\n");
+
+export const WINDOWS_EDITOR_PROBE_SCRIPT = [
+  "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
+  "$cands = [ordered]@{",
+  "  nvim  = @(\"$env:ProgramFiles\\Neovim\\bin\\nvim.exe\", \"$env:LOCALAPPDATA\\Programs\\Neovim\\bin\\nvim.exe\", \"$env:LOCALAPPDATA\\Microsoft\\WinGet\\Links\\nvim.exe\", \"$env:USERPROFILE\\scoop\\shims\\nvim.exe\");",
+  "  hx    = @(\"$env:ProgramFiles\\Helix\\hx.exe\", \"$env:LOCALAPPDATA\\Microsoft\\WinGet\\Links\\hx.exe\", \"$env:USERPROFILE\\scoop\\shims\\hx.exe\");",
+  "  helix = @();",
+  "  micro = @(\"$env:LOCALAPPDATA\\Microsoft\\WinGet\\Links\\micro.exe\", \"$env:USERPROFILE\\scoop\\shims\\micro.exe\");",
+  "  edit  = @(\"$env:SystemRoot\\System32\\edit.exe\", \"$env:LOCALAPPDATA\\Microsoft\\WinGet\\Links\\edit.exe\", \"$env:USERPROFILE\\scoop\\shims\\edit.exe\");",
+  "  vim   = @(\"$env:ProgramFiles\\Git\\usr\\bin\\vim.exe\", \"${env:ProgramFiles(x86)}\\Git\\usr\\bin\\vim.exe\", \"$env:USERPROFILE\\scoop\\shims\\vim.exe\");",
+  "  nano  = @(\"$env:ProgramFiles\\Git\\usr\\bin\\nano.exe\", \"${env:ProgramFiles(x86)}\\Git\\usr\\bin\\nano.exe\", \"$env:LOCALAPPDATA\\Microsoft\\WinGet\\Links\\nano.exe\", \"$env:USERPROFILE\\scoop\\shims\\nano.exe\")",
+  "};",
+  "$found = @();",
+  "foreach ($k in $cands.Keys) {",
+  "  $hit = $null;",
+  "  $cmd = Get-Command $k -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch '\\.com$' } | Select-Object -First 1;",
+  "  if ($cmd -and $cmd.Source) { $hit = $cmd.Source; }",
+  "  else {",
+  "    foreach ($p in $cands[$k]) {",
+  "      if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { $hit = $p; break; }",
+  "    }",
+  "  }",
+  "  if ($hit) {",
+  "    $entry = @{ id = $k; path = $hit };",
+  "    if ($hit -match '[\\\\/]Git[\\\\/]usr[\\\\/]bin[\\\\/][^\\\\/]+$') {",
+  "      $envExe = Join-Path (Split-Path -Parent $hit) 'env.exe';",
+  "      if (Test-Path -LiteralPath $envExe -PathType Leaf) { $entry.envPath = $envExe; }",
+  "    }",
+  "    $found += $entry;",
+  "  }",
+  "}",
+  "@{ os = 'Windows'; visual = [string]$env:VISUAL; editor = [string]$env:EDITOR; found = $found } | ConvertTo-Json -Compress"
+].join(" ");
+
+const EDITOR_LABELS = {
+  nvim: "Neovim",
+  hx: "Helix",
+  helix: "Helix",
+  micro: "Micro",
+  edit: "Microsoft Edit",
+  vim: "Vim",
+  nano: "Nano",
+  vi: "Vi",
+  emacs: "Emacs (TUI)"
+};
+
+const POSIX_EDITOR_PRIORITY = ["nvim", "hx", "micro", "vim", "nano", "vi"];
+const WINDOWS_EDITOR_PRIORITY = ["nvim", "hx", "micro", "edit", "vim", "nano"];
+
+const GUI_EDITOR_NAMES = new Set([
+  "code",
+  "code-insiders",
+  "codium",
+  "cursor",
+  "windsurf",
+  "zed",
+  "subl",
+  "sublime_text",
+  "atom",
+  "notepad",
+  "notepad++",
+  "gedit",
+  "kate",
+  "mousepad",
+  "xed",
+  "pluma",
+  "leafpad",
+  "mate",
+  "textedit",
+  "open",
+  "xdg-open",
+  "rundll32",
+  "explorer",
+  "start",
+  "idea",
+  "pycharm",
+  "webstorm",
+  "goland",
+  "clion",
+  "rider",
+  "rubymine",
+  "phpstorm",
+  "fleet",
+  "gvim",
+  "mvim",
+  "nvim-qt",
+  "neovide"
+]);
+
+function editorBaseName(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return "";
+  const parts = raw.split(/[\\/]/);
+  const last = parts[parts.length - 1] || raw;
+  return last.replace(/\.(exe|cmd|bat|app)$/i, "").toLowerCase();
+}
+
+export function tokenizeEditorSpec(spec, { isWindows = false } = {}) {
+  if (typeof spec !== "string") return null;
+  const trimmed = spec.trim();
+  if (!trimmed) return null;
+
+  const tokens = [];
+  let cur = "";
+  let inQuote = null;
+  let hasToken = false;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (isWindows) {
+      if (inQuote === '"') {
+        if (ch === "\\" && trimmed[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else if (ch === '"') {
+          inQuote = null;
+        } else {
+          cur += ch;
+        }
+      } else if (ch === '"') {
+        inQuote = '"';
+        hasToken = true;
+      } else if (/\s/.test(ch)) {
+        if (hasToken || cur.length > 0) {
+          tokens.push(cur);
+          cur = "";
+          hasToken = false;
+        }
+      } else {
+        cur += ch;
+        hasToken = true;
+      }
+    } else {
+      if (inQuote === "'") {
+        if (ch === "'") inQuote = null;
+        else cur += ch;
+      } else if (inQuote === '"') {
+        if (ch === "\\" && i + 1 < trimmed.length && ['"', "\\", "$", "`"].includes(trimmed[i + 1])) {
+          cur += trimmed[++i];
+        } else if (ch === '"') {
+          inQuote = null;
+        } else {
+          cur += ch;
+        }
+      } else if (ch === "'" || ch === '"') {
+        inQuote = ch;
+        hasToken = true;
+      } else if (ch === "\\" && i + 1 < trimmed.length) {
+        cur += trimmed[++i];
+        hasToken = true;
+      } else if (/\s/.test(ch)) {
+        if (hasToken || cur.length > 0) {
+          tokens.push(cur);
+          cur = "";
+          hasToken = false;
+        }
+      } else {
+        cur += ch;
+        hasToken = true;
+      }
+    }
+  }
+  if (hasToken || cur.length > 0) tokens.push(cur);
+  if (tokens.length === 0 || !tokens[0]) return null;
+  return { command: tokens[0], args: tokens.slice(1) };
+}
+
+export function isGuiEditorCommand(command, args = []) {
+  const base = editorBaseName(command);
+  if (!base) return true;
+  if (GUI_EDITOR_NAMES.has(base)) return true;
+  if (base === "emacs" || base === "emacsclient") {
+    const list = Array.isArray(args) ? args : [];
+    const hasTtyFlag = list.some((a) => a === "-nw" || a === "-t" || a === "--tty");
+    return !hasTtyFlag;
+  }
+  return false;
+}
+
+function buildEditorListFromProbe({ visual = "", editor = "", foundMap = new Map(), envMap = new Map(), priority = POSIX_EDITOR_PRIORITY, isWindows = false }) {
+  const canonicalFound = new Map();
+  const canonicalEnv = new Map();
+  for (const [rawId, rawPath] of foundMap.entries()) {
+    const lowerId = String(rawId || "").toLowerCase();
+    const pathStr = String(rawPath || "").trim();
+    if (!lowerId || !pathStr) continue;
+    const canonId = lowerId === "helix" ? "hx" : lowerId;
+    if (!canonicalFound.has(canonId)) {
+      canonicalFound.set(canonId, pathStr);
+      const envPath = envMap.get(rawId) || envMap.get(canonId);
+      if (envPath) canonicalEnv.set(canonId, String(envPath).trim());
+    }
+  }
+
+  const wrapGitUtf8 = (canonId, cmd, args) => {
+    if (!isWindows) return { command: cmd, args };
+    let envPath = canonId ? canonicalEnv.get(canonId) : null;
+    if (!envPath && /[\\/]Git[\\/]usr[\\/]bin[\\/][^\\/]+$/i.test(cmd)) {
+      for (const [k, foundPath] of canonicalFound.entries()) {
+        if (foundPath.toLowerCase() === cmd.toLowerCase() && canonicalEnv.has(k)) {
+          envPath = canonicalEnv.get(k);
+          break;
+        }
+      }
+    }
+    if (envPath) {
+      return {
+        command: envPath,
+        args: ["LANG=C.UTF-8", "LC_ALL=C.UTF-8", cmd, ...args]
+      };
+    }
+    return { command: cmd, args };
+  };
+
+  const editors = [];
+  const usedIds = new Set();
+
+  const tryPromoteEnv = (rawSpec) => {
+    const trimmedSpec = typeof rawSpec === "string" ? rawSpec.trim() : "";
+    let tok = null;
+    if (isWindows && trimmedSpec && !trimmedSpec.startsWith('"')) {
+      const lowerSpec = trimmedSpec.toLowerCase();
+      for (const [, foundPath] of canonicalFound.entries()) {
+        const lowerFound = foundPath.toLowerCase();
+        if (lowerSpec === lowerFound) {
+          tok = { command: foundPath, args: [] };
+          break;
+        }
+        if (lowerSpec.startsWith(lowerFound) && /\s/.test(trimmedSpec[foundPath.length])) {
+          const rest = tokenizeEditorSpec(trimmedSpec.slice(foundPath.length), { isWindows: true });
+          tok = { command: foundPath, args: rest ? [rest.command, ...rest.args] : [] };
+          break;
+        }
+      }
+    }
+    if (!tok) tok = tokenizeEditorSpec(trimmedSpec, { isWindows });
+    if (!tok || isGuiEditorCommand(tok.command, tok.args)) return;
+
+    const base = editorBaseName(tok.command);
+    if (!base) return;
+    const isBareName = !/[\\/]/.test(tok.command);
+    const canonBase = base === "helix" ? "hx" : base;
+    const matchedDetectedPath = canonicalFound.get(canonBase);
+
+    if (canonBase === "emacs" || canonBase === "emacsclient") {
+      const envId = `env:${base}`;
+      if (usedIds.has(envId)) return;
+      usedIds.add(envId);
+      const resolvedCmd = isBareName && canonicalFound.has("emacs") && base === "emacs"
+        ? canonicalFound.get("emacs")
+        : tok.command;
+      editors.push({
+        id: envId,
+        label: EDITOR_LABELS.emacs,
+        shortLabel: base,
+        command: resolvedCmd,
+        args: tok.args,
+        source: "env"
+      });
+      return;
+    }
+
+    if (matchedDetectedPath && priority.includes(canonBase)) {
+      if (usedIds.has(canonBase)) return;
+      usedIds.add(canonBase);
+      const wrapped = wrapGitUtf8(canonBase, isBareName ? matchedDetectedPath : tok.command, tok.args);
+      editors.push({
+        id: canonBase,
+        label: EDITOR_LABELS[canonBase] || canonBase,
+        shortLabel: canonBase,
+        command: wrapped.command,
+        args: wrapped.args,
+        source: "env"
+      });
+      return;
+    }
+
+    const envId = `env:${base}`;
+    if (usedIds.has(envId)) return;
+    usedIds.add(envId);
+    const wrapped = wrapGitUtf8(null, tok.command, tok.args);
+    editors.push({
+      id: envId,
+      label: EDITOR_LABELS[base] || base,
+      shortLabel: base,
+      command: wrapped.command,
+      args: wrapped.args,
+      source: "env"
+    });
+  };
+
+  tryPromoteEnv(visual);
+  tryPromoteEnv(editor);
+
+  for (const id of priority) {
+    if (usedIds.has(id)) continue;
+    const foundPath = canonicalFound.get(id);
+    if (!foundPath) continue;
+    usedIds.add(id);
+    const wrapped = wrapGitUtf8(id, foundPath, []);
+    editors.push({
+      id,
+      label: EDITOR_LABELS[id] || id,
+      shortLabel: id,
+      command: wrapped.command,
+      args: wrapped.args,
+      source: "detected"
+    });
+  }
+
+  return editors;
+}
+
+export function parsePosixEditorProbeOutput(stdout) {
+  let osLine = "";
+  let visual = "";
+  let editor = "";
+  const foundMap = new Map();
+
+  for (const rawLine of String(stdout || "").split(/\r?\n/)) {
+    if (rawLine.startsWith("OS=")) {
+      osLine = rawLine.slice(3).trim();
+    } else if (rawLine.startsWith("VISUAL=")) {
+      visual = rawLine.slice(7).trim();
+    } else if (rawLine.startsWith("EDITOR=")) {
+      editor = rawLine.slice(7).trim();
+    } else if (rawLine.startsWith("FOUND=")) {
+      const rest = rawLine.slice(6);
+      const tabIdx = rest.indexOf("\t");
+      if (tabIdx > 0) {
+        const id = rest.slice(0, tabIdx).trim();
+        const binPath = rest.slice(tabIdx + 1).trim();
+        if (id && binPath && !foundMap.has(id)) {
+          foundMap.set(id, binPath);
+        }
+      }
+    }
+  }
+
+  const hostOs = /^darwin/i.test(osLine) ? "macos" : "linux";
+  const editors = buildEditorListFromProbe({
+    visual,
+    editor,
+    foundMap,
+    priority: POSIX_EDITOR_PRIORITY,
+    isWindows: false
+  });
+  return { hostOs, editors };
+}
+
+export function parseWindowsEditorProbeOutput(stdout) {
+  const raw = String(stdout || "").trim();
+  if (!raw) return { hostOs: "windows", editors: [] };
+  const data = JSON.parse(raw);
+  const foundArr = Array.isArray(data?.found)
+    ? data.found
+    : (data?.found ? [data.found] : []);
+  const foundMap = new Map();
+  const envMap = new Map();
+  for (const item of foundArr) {
+    if (item?.id && item?.path && !foundMap.has(item.id)) {
+      const id = String(item.id);
+      foundMap.set(id, String(item.path));
+      if (typeof item.envPath === "string" && item.envPath.trim()) {
+        envMap.set(id, item.envPath.trim());
+      }
+    }
+  }
+  const editors = buildEditorListFromProbe({
+    visual: typeof data?.visual === "string" ? data.visual : "",
+    editor: typeof data?.editor === "string" ? data.editor : "",
+    foundMap,
+    envMap,
+    priority: WINDOWS_EDITOR_PRIORITY,
+    isWindows: true
+  });
+  return { hostOs: "windows", editors };
+}
+
+export async function discoverHostEditors({
+  on = null,
+  platform = "linux",
+  wsl = false,
+  execFn,
+  timeoutMs = 10000
+} = {}) {
+  if (typeof execFn !== "function") {
+    throw new Error("discoverHostEditors requires execFn");
+  }
+  const runWindowsProbe = async () => {
+    const res = await execFn(
+      "powershell",
+      ["-NoProfile", "-Command", WINDOWS_EDITOR_PROBE_SCRIPT],
+      { on: on ?? null, timeout: timeoutMs }
+    );
+    if (res.code !== 0) {
+      throw new Error((res.stderr || "Failed to probe terminal editors on Windows host").trim());
+    }
+    return parseWindowsEditorProbeOutput(res.stdout);
+  };
+
+  if (!on && platform === "windows" && !wsl) {
+    return runWindowsProbe();
+  }
+
+  let res;
+  try {
+    res = await execFn("sh", ["-c", POSIX_EDITOR_PROBE_SCRIPT], { on: on ?? null, timeout: timeoutMs });
+  } catch (err) {
+    if (/cannot start sh|program not found|enoent/i.test(String(err))) {
+      return runWindowsProbe();
+    }
+    throw err;
+  }
+
+  if (res.code === 86) {
+    return runWindowsProbe();
+  }
+  if (res.code !== 0) {
+    throw new Error((res.stderr || "Failed to probe terminal editors on host").trim());
+  }
+  return parsePosixEditorProbeOutput(res.stdout);
+}
+
+export function selectPreferredEditor(editors, preferredId = null) {
+  if (!Array.isArray(editors) || editors.length === 0) return null;
+  if (preferredId) {
+    const match = editors.find((e) => e?.id === preferredId);
+    if (match) return match;
+  }
+  return editors[0] ?? null;
+}
+
+export function normalizeHostFilePath(fullPath) {
+  if (typeof fullPath !== "string") return "";
+  if (!fullPath.trim() || /[\r\n\0]/.test(fullPath)) return "";
+  const raw = fullPath.trim();
+  const isWinDrive = /^[a-zA-Z]:[\\/]/.test(raw);
+  const isWinUnc = raw.startsWith("\\\\");
+  if (isWinDrive) {
+    const norm = raw.replace(/\//g, "\\").replace(/\\+/g, "\\");
+    return norm;
+  }
+  if (isWinUnc) {
+    const rest = raw.slice(2).replace(/\//g, "\\").replace(/\\+/g, "\\");
+    return "\\\\" + rest;
+  }
+  return raw.replace(/\/+/g, "/");
+}
+
+export function dirnameForHostPath(fullPath, fallbackDir = "") {
+  const norm = normalizeHostFilePath(fullPath);
+  if (!norm) return fallbackDir;
+
+  if (/^[a-zA-Z]:\\/.test(norm)) {
+    const lastSep = norm.lastIndexOf("\\");
+    if (lastSep <= 2) return norm.slice(0, 3);
+    return norm.slice(0, lastSep);
+  }
+  if (norm.startsWith("\\\\")) {
+    const parts = norm.slice(2).split("\\").filter(Boolean);
+    if (parts.length <= 2) return "\\\\" + parts.join("\\");
+    parts.pop();
+    return "\\\\" + parts.join("\\");
+  }
+  const lastSlash = norm.lastIndexOf("/");
+  if (lastSlash === -1) return fallbackDir;
+  if (lastSlash === 0) return "/";
+  return norm.slice(0, lastSlash);
+}
+
+export function buildHcEditorRunArgs({ on = null, cwd = "", editor, filePath } = {}) {
+  if (!editor?.command || typeof editor.command !== "string" || /[\r\n\0]/.test(editor.command)) {
+    throw new Error("Invalid editor command");
+  }
+  if (!filePath || typeof filePath !== "string" || /[\r\n\0]/.test(filePath)) {
+    throw new Error("Invalid file path");
+  }
+  const args = ["run", "--json", "--no-parent", "--rm", "--bg"];
+  if (on) args.push("--on", String(on));
+  if (cwd) args.push("--cwd", String(cwd));
+  args.push("--", editor.command);
+  if (Array.isArray(editor.args)) {
+    for (const a of editor.args) {
+      if (typeof a === "string") args.push(a);
+    }
+  }
+  args.push(filePath);
+  return args;
+}
+
+export function isEditableFileView({
+  file = null,
+  linkedMarkdownReturn = null,
+  isImage = false,
+  isBinaryFile = false,
+  fileError = null
+} = {}) {
+  if (!file && !linkedMarkdownReturn) return false;
+  if (isImage) return false;
+  if (isBinaryFile) return false;
+  if (fileError === "This file is no longer available") return false;
+  return true;
+}
+
+export function isSwapOrTempWatchPath(changedPath) {
+  if (typeof changedPath !== "string" || !changedPath) return false;
+  const parts = changedPath.split(/[\\/]/);
+  const base = parts[parts.length - 1] || "";
+  if (!base) return false;
+  if (/\.(swp|swo|swn|tmp)$/i.test(base)) return true;
+  if (base.endsWith("~")) return true;
+  if (base.startsWith(".#")) return true;
+  if (base.length >= 2 && base.startsWith("#") && base.endsWith("#")) return true;
+  return false;
+}

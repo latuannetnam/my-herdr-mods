@@ -7,6 +7,9 @@ import {
   panes,
   focused,
   exec,
+  hc,
+  terminals,
+  notify,
   readTextFile,
   watchFolder,
   theme,
@@ -48,7 +51,14 @@ import {
   checkFileTransferInstalled,
   shouldRecheckFileTransferPresence,
   buildTransferLaunchPayload,
-  findActiveSpaceTransferTab
+  findActiveSpaceTransferTab,
+  discoverHostEditors,
+  selectPreferredEditor,
+  normalizeHostFilePath,
+  dirnameForHostPath,
+  buildHcEditorRunArgs,
+  isEditableFileView,
+  isSwapOrTempWatchPath
 } from "./helpers.js";
 import { createHtmlPreviewClient } from "./html-client.js";
 
@@ -61,7 +71,11 @@ const CLOSE_TIMEOUT_MS = 180;
 const DAEMON_ENSURE_TIMEOUT_MS = 10000;
 const REMOTE_POLL_MS = 10000;
 const MENU_SHARED_KEY = "my-files.menuAction";
+const EDITOR_MENU_SHARED_KEY = "my-files.editorMenuAction";
 const PREVIEW_WINDOW_KEY = "my-files-preview";
+const EDITOR_WINDOW_KEY = "my-files-editor";
+const HOST_EDITOR_CACHE = globalThis[Symbol.for("my-files.hostEditors.v1")] ??= new Map();
+const LIVE_EDITOR_SESSIONS = globalThis[Symbol.for("my-files.editorSessions.v1")] ??= new Map();
 
 const GPUI_TO_CDP_KEY = {
   backspace: { key: "Backspace", code: "Backspace" },
@@ -389,6 +403,16 @@ export default class Files extends View {
       return;
     }
 
+    if (p.editorMenu === true) {
+      this.role = "editor_menu";
+      return;
+    }
+
+    if (p.editorTitlebar === true) {
+      this.role = "editor_titlebar";
+      return;
+    }
+
     this.role = p.previewMode === "pane"
       ? "pane"
       : p.previewMode === "window"
@@ -397,12 +421,17 @@ export default class Files extends View {
     this.targetKey = makeInstanceKey(this.role);
     this.previewFocus = cx.focus_handle();
     this.lastMenuNonce = shared(MENU_SHARED_KEY)?.nonce ?? null;
+    this.lastEditorMenuNonce = shared(EDITOR_MENU_SHARED_KEY)?.nonce ?? null;
 
     // Shared preview state across sidebar, pane, and window roles
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.isMarkdown = false; this.isHtml = false; this.isMermaid = false; this.isMermaidMarkdown = false; this.isImage = false; this.viewMode = "preview"; this.rawText = null;
     this.rawLoading = false; this.rawFilePath = null; this.fileError = null;
+    this.isBinaryFile = false;
+    this.launchingEditor = false;
+    this.launchingEditorAt = 0;
+    this.watchedEditorTerminals = new Map();
     this.hasFileTransfer = false;
     this.lastFtStatusTs = null;
     this.lastFtCheckAt = 0;
@@ -522,6 +551,9 @@ export default class Files extends View {
       cx.timer.every(REMOTE_POLL_MS, cx2 => {
         this.pollRemoteHtmlStat(cx2);
         this.pollStandaloneImageMedia(cx2);
+        if (this.on && !this.usesHtmlPreview() && !this.isImage && (this.file || this.linkedMarkdownReturn) && window()?.visible !== false && this.isTabActive()) {
+          this.reloadOpenFile(cx2, { preserveOnError: true });
+        }
       });
       return;
     }
@@ -537,6 +569,7 @@ export default class Files extends View {
   }
 
   async close(cx) {
+    if (this.role === "menu" || this.role === "editor_menu" || this.role === "editor_titlebar") return;
     this.closing = true;
     this.mouseQueue.clear();
     this.imageGen += 1;
@@ -1889,7 +1922,7 @@ export default class Files extends View {
           const changed = await watch;
           if (this.closing || this.standaloneWatchedRoot !== root) break;
           if (!Array.isArray(changed) || changed.length === 0) break;
-          const relevant = changed.some(p => !isInsideDir(p, framesDir));
+          const relevant = changed.some(p => !isInsideDir(p, framesDir) && !isSwapOrTempWatchPath(p));
           if (!relevant) continue;
           if (this.usesHtmlPreview() && this.viewMode === "preview" && this.shouldPreviewBeActive()) {
             this.reloadHtmlSession(cx2, true);
@@ -1952,7 +1985,7 @@ export default class Files extends View {
           if (this.closing || this.context !== context) break;
           if (!Array.isArray(changed) || changed.length === 0) break;
           if (!this.current(context)) continue;
-          const relevant = changed.some(p => !isInsideDir(p, framesDir));
+          const relevant = changed.some(p => !isInsideDir(p, framesDir) && !isSwapOrTempWatchPath(p));
           if (relevant) this.refresh(cx2, { fromWatch: true });
         }
       } catch {
@@ -2052,6 +2085,7 @@ export default class Files extends View {
       this.sessionGen += 1;
       this.stopLongPoll();
       this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.rawLoading = false; this.fileError = null;
+      this.isBinaryFile = false;
       this.sessionId = null; this.openingHtml = false; this.resumingSession = false; this.sessionPaused = false;
       this.sessionHibernated = false; this.reloadingHtml = false;
       this.previewUrl = null; this.framePath = null; this.frameLayerState = null; this.frameLayers = []; this.frameSeq = 0; this.frameWidth = 0; this.frameHeight = 0;
@@ -2198,6 +2232,7 @@ export default class Files extends View {
     if (text === null) {
       if (preserveOnError && this.rawText !== null) return false;
       this.code?.release(); this.code = null; this.rawText = null;
+      this.isBinaryFile = false;
       this.fileError = "This file is no longer available";
       return true;
     }
@@ -2205,9 +2240,11 @@ export default class Files extends View {
     if (bounded.binary) {
       if (preserveOnError && this.rawText !== null) return false;
       this.code?.release(); this.code = null; this.rawText = null;
+      this.isBinaryFile = true;
       this.fileError = "Binary file · no text preview";
       return true;
     }
+    this.isBinaryFile = false;
     if (this.rawText === bounded.text && this.code && !this.fileError) {
       return false;
     }
@@ -2282,7 +2319,7 @@ export default class Files extends View {
     this.linkedMarkdownDisplayPath = "";
     this.resetImageState();
     this.code?.release(); this.code = null; this.rawText = null; this.rawFilePath = null; this.rawLoading = false;
-    this.file = path; this.fileError = null;
+    this.file = path; this.fileError = null; this.isBinaryFile = false;
     this.isMarkdown = isMarkdownPath(path);
     this.isHtml = isHtmlOrSvg(path);
     this.isMermaid = isMermaidPath(path);
@@ -2394,6 +2431,502 @@ export default class Files extends View {
       if (entry.dir && open) this.rows(path, depth + 1, out, t);
     }
     return out;
+  }
+
+  canEditCurrentFile() {
+    return isEditableFileView({
+      file: this.file,
+      linkedMarkdownReturn: this.linkedMarkdownReturn,
+      isImage: this.isImage,
+      isBinaryFile: this.isBinaryFile,
+      fileError: this.fileError
+    });
+  }
+
+  hostEditorKey() {
+    if (this.on) return `remote:${this.on}`;
+    const wsl = typeof settings()?.wsl === "string" && settings().wsl ? settings().wsl : null;
+    if (wsl) return `wsl:${wsl}`;
+    return `local:${window()?.platform || "unknown"}`;
+  }
+
+  hostDisplayLabel() {
+    if (this.on) return this.on;
+    const wsl = typeof settings()?.wsl === "string" && settings().wsl ? settings().wsl : null;
+    if (wsl) return `WSL (${wsl})`;
+    return "local";
+  }
+
+  getPreferredEditorId(hostKey) {
+    try {
+      const storage = globalThis.localStorage;
+      if (!storage || typeof storage.getItem !== "function") return null;
+      const val = storage.getItem(`my-files.preferredEditor:${hostKey}`);
+      return typeof val === "string" && val ? val : null;
+    } catch {
+      return null;
+    }
+  }
+
+  setPreferredEditorId(hostKey, editorId) {
+    try {
+      const storage = globalThis.localStorage;
+      if (!storage || typeof storage.setItem !== "function") return;
+      if (editorId) storage.setItem(`my-files.preferredEditor:${hostKey}`, String(editorId));
+      else storage.removeItem?.(`my-files.preferredEditor:${hostKey}`);
+    } catch {
+      // Ignore storage write failures
+    }
+  }
+
+  resolveCurrentEditableTarget() {
+    const effectiveRoot = this.jailRoot || this.repoRoot || this.root || "";
+    let rawFull = "";
+    let displayPath = "";
+    if (this.linkedMarkdownReturn && this.rawFilePath) {
+      rawFull = this.rawFilePath;
+      displayPath = this.linkedMarkdownDisplayPath || stripRootPrefix(effectiveRoot, this.rawFilePath) || this.rawFilePath;
+    } else if (this.usesHtmlPreview()) {
+      const cleanRel = String(this.currentPath || this.file || "").split(/[?#]/)[0];
+      rawFull = resolveFullFilePath(this.root, this.jailRoot || this.repoRoot, cleanRel, this.file);
+      displayPath = cleanRel || this.file || "";
+    } else {
+      rawFull = joinPath(this.root, this.file);
+      displayPath = this.file || "";
+    }
+    const fullPath = normalizeHostFilePath(rawFull);
+    const parentDir = dirnameForHostPath(fullPath, normalizeHostFilePath(this.root || ""));
+    return {
+      fullPath,
+      parentDir,
+      displayPath: displayPath || fullPath,
+      on: this.on ?? null
+    };
+  }
+
+  async ensureHostEditors({ force = false } = {}) {
+    const hostKey = this.hostEditorKey();
+    if (!force && HOST_EDITOR_CACHE.has(hostKey)) {
+      return HOST_EDITOR_CACHE.get(hostKey);
+    }
+    const isWsl = Boolean(!this.on && typeof settings()?.wsl === "string" && settings().wsl);
+    const info = await discoverHostEditors({
+      on: this.on ?? null,
+      platform: window()?.platform || "linux",
+      wsl: isWsl,
+      execFn: exec,
+      timeoutMs: 10000
+    });
+    HOST_EDITOR_CACHE.set(hostKey, info);
+    return info;
+  }
+
+  pruneLiveEditorSessions() {
+    const now = Date.now();
+    const liveSet = new Set(terminals().map(t => t.address));
+    const dockedSet = new Set(panes().map(p => p.terminal).filter(Boolean));
+    for (const [addr, session] of LIVE_EDITOR_SESSIONS.entries()) {
+      if (dockedSet.has(addr) || !session?.fullPath) {
+        LIVE_EDITOR_SESSIONS.delete(addr);
+      } else if (!liveSet.has(addr) && now - (session.launchedAt || 0) >= 3000) {
+        LIVE_EDITOR_SESSIONS.delete(addr);
+      }
+    }
+  }
+
+  openEditorLayoutOverlay(session) {
+    openOverlay({
+      kind: "window",
+      key: session.overlayKey,
+      width: 0.82,
+      height: 0.84,
+      layout: {
+        type: "column",
+        children: [
+          {
+            type: "block",
+            size: { px: 32 },
+            content: {
+              mod: "my-files",
+              props: {
+                editorTitlebar: true,
+                terminal: session.terminal,
+                displayPath: session.displayPath,
+                fullPath: session.fullPath,
+                editorId: session.editorId,
+                editorLabel: session.editorLabel,
+                on: session.on
+              }
+            }
+          },
+          {
+            type: "block",
+            content: { terminal: session.terminal }
+          }
+        ]
+      }
+    });
+    run("pane.focus", { terminal: session.terminal });
+  }
+
+  openInTerminalEditor(cx, { editorId = null, forceRescan = false } = {}) {
+    if (this.launchingEditor && Date.now() - (this.launchingEditorAt || 0) < 15000) return;
+    if (!this.canEditCurrentFile() || !cx) return;
+    if (typeof checking === "function" && checking()) return;
+    const target = this.resolveCurrentEditableTarget();
+    if (!target.fullPath) {
+      notify({ title: "Cannot open editor", body: "Unable to resolve file path.", level: "warning" });
+      return;
+    }
+
+    const hostKey = this.hostEditorKey();
+    const hostLabel = this.hostDisplayLabel();
+    if (editorId) this.setPreferredEditorId(hostKey, editorId);
+    const preferredId = editorId || this.getPreferredEditorId(hostKey);
+
+    this.pruneLiveEditorSessions();
+    if (!editorId && !forceRescan) {
+      for (const session of LIVE_EDITOR_SESSIONS.values()) {
+        if (
+          (session.on ?? null) === target.on &&
+          session.fullPath === target.fullPath &&
+          (!preferredId || session.editorId === preferredId)
+        ) {
+          this.watchedEditorTerminals.set(session.terminal, {
+            launchedAt: session.launchedAt || Date.now(),
+            seenLive: terminals().some(term => term.address === session.terminal)
+          });
+          this.openEditorLayoutOverlay(session);
+          return;
+        }
+      }
+    }
+
+    cx.spawn(async cx2 => {
+      try {
+        await cx2.sleep(0);
+        if (this.closing) return;
+        this.launchingEditor = true;
+        this.launchingEditorAt = Date.now();
+        cx2.notify();
+
+        const info = await this.ensureHostEditors({ force: forceRescan });
+        if (this.closing) return;
+        const editor = selectPreferredEditor(info.editors, preferredId);
+        if (!editor) {
+          notify({
+            title: "No terminal editor found",
+            body: `No text-based editor (nvim, hx, micro, edit, vim, nano, vi) was found on ${hostLabel}.`,
+            level: "warning"
+          });
+          return;
+        }
+
+        const runArgs = buildHcEditorRunArgs({
+          on: target.on,
+          cwd: target.parentDir,
+          editor,
+          filePath: target.fullPath
+        });
+        const res = await hc(runArgs);
+        if (res.code !== 0) {
+          throw new Error((res.stderr || res.stdout || "hc run failed").trim());
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse((res.stdout || "").trim());
+        } catch {
+          throw new Error("Unexpected response from hc run while starting editor");
+        }
+        const address = parsed?.address;
+        if (!address || typeof address !== "string") {
+          throw new Error("hc run did not return a terminal address");
+        }
+
+        let seenLive = terminals().some(term => term.address === address);
+        for (let i = 0; i < 20 && !seenLive && !this.closing; i++) {
+          await cx2.sleep(20);
+          seenLive = terminals().some(term => term.address === address);
+        }
+        if (this.closing) return;
+
+        const overlayKey = LIVE_EDITOR_SESSIONS.size === 0
+          ? EDITOR_WINDOW_KEY
+          : `${EDITOR_WINDOW_KEY}-${address.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+        const now = Date.now();
+        const session = {
+          terminal: address,
+          overlayKey,
+          displayPath: target.displayPath,
+          fullPath: target.fullPath,
+          editorId: editor.id,
+          editorLabel: editor.label,
+          on: target.on,
+          launchedAt: now
+        };
+        LIVE_EDITOR_SESSIONS.set(address, session);
+        this.watchedEditorTerminals.set(address, { launchedAt: now, seenLive });
+        this.openEditorLayoutOverlay(session);
+        await cx2.sleep(40);
+        if (!this.closing) run("pane.focus", { terminal: address });
+      } catch (err) {
+        notify({
+          title: "Cannot open terminal editor",
+          body: String(err?.message || err || "Unknown error"),
+          level: "error"
+        });
+      } finally {
+        this.launchingEditor = false;
+        this.launchingEditorAt = 0;
+        if (!this.closing) cx2.notify();
+      }
+    });
+  }
+
+  openEditorPickerMenu(cx, { forceRescan = false } = {}) {
+    if (!this.canEditCurrentFile() || !cx) return;
+    if (typeof checking === "function" && checking()) return;
+    const hostKey = this.hostEditorKey();
+    const hostLabel = this.hostDisplayLabel();
+    const targetKey = this.targetKey;
+    cx.spawn(async () => {
+      try {
+        const info = await this.ensureHostEditors({ force: forceRescan });
+        if (this.closing) return;
+        const chosen = selectPreferredEditor(info.editors, this.getPreferredEditorId(hostKey));
+        openOverlay({
+          mod: "my-files",
+          kind: "popup",
+          width: 240,
+          height: 320,
+          at: "pointer",
+          props: {
+            editorMenu: true,
+            targetKey,
+            hostLabel,
+            editors: info.editors,
+            selectedEditorId: chosen?.id ?? null
+          }
+        });
+      } catch (err) {
+        notify({
+          title: "Failed to scan editors",
+          body: String(err?.message || err || "Unknown error"),
+          level: "error"
+        });
+      }
+    });
+  }
+
+  renderEditSplitButton(t, { compact = false, stopWindowDrag = false } = {}) {
+    let mainBtn = h_flex()
+      .id("files-edit-btn")
+      .flex_none()
+      .h_full()
+      .px(compact ? 7 : 9)
+      .items_center()
+      .justify_center()
+      .text_size(11)
+      .text_color(this.launchingEditor ? t.dim : t.foreground)
+      .cursor_pointer()
+      .hover(s => s.bg(t.hover))
+      .on_click((_e, cx) => this.openInTerminalEditor(cx))
+      .child(this.launchingEditor ? "Edit…" : "Edit");
+    let dropBtn = h_flex()
+      .id("files-edit-picker-btn")
+      .flex_none()
+      .w(18)
+      .h_full()
+      .items_center()
+      .justify_center()
+      .text_size(10)
+      .text_color(t.muted)
+      .cursor_pointer()
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => this.openEditorPickerMenu(cx))
+      .child("▾");
+    if (stopWindowDrag) {
+      mainBtn = mainBtn.on_mouse_down("left", stopDragProp);
+      dropBtn = dropBtn.on_mouse_down("left", stopDragProp);
+    }
+    return h_flex()
+      .id("files-edit-group")
+      .flex_none()
+      .h(22)
+      .rounded(5)
+      .overflow_hidden()
+      .items_center()
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(mainBtn)
+      .child(div().w(1).h(14).flex_none().bg(t.border))
+      .child(dropBtn);
+  }
+
+  renderEditorMenuPopup() {
+    const t = theme();
+    const p = this.initProps || {};
+    const targetKey = p.targetKey;
+    const hostLabel = p.hostLabel || "local";
+    const editors = Array.isArray(p.editors) ? p.editors : [];
+    const selectedEditorId = p.selectedEditorId || null;
+
+    const emit = (payload) => {
+      setShared(EDITOR_MENU_SHARED_KEY, {
+        targetKey,
+        ...payload,
+        ts: Date.now(),
+        nonce: makeNonce()
+      });
+      const overlayId = p.overlay ?? props()?.overlay;
+      if (overlayId) closeOverlay(overlayId);
+    };
+
+    // Intrinsic sizing for kind: "popup" overlays: .w_full(), no .size_full(), no .flex_1().min_h(0), no outer .border_1().
+    return v_flex()
+      .id("my-files-editor-menu")
+      .w_full()
+      .max_h(320)
+      .overflow_y_scrollbar()
+      .p(6)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .text_size(12)
+      .child(
+        div()
+          .flex_none()
+          .w_full()
+          .px(10)
+          .py(4)
+          .text_size(11)
+          .text_color(t.dim)
+          .truncate()
+          .child(`Terminal editor · ${hostLabel}`)
+      )
+      .when(editors.length === 0, el =>
+        el.child(
+          div()
+            .flex_none()
+            .w_full()
+            .px(10)
+            .py(8)
+            .text_size(12)
+            .text_color(t.muted)
+            .child("No TUI editor detected on this host")
+        )
+      )
+      .children(
+        editors.map((ed) => {
+          const active = ed.id === selectedEditorId;
+          return h_flex()
+            .id(`editor-opt-${ed.id}`)
+            .flex_none()
+            .w_full()
+            .h(30)
+            .px(10)
+            .gap(8)
+            .rounded(6)
+            .items_center()
+            .cursor_pointer()
+            .when(active, el => el.bg(t.selected))
+            .hover(s => s.bg(active ? t.selected : t.hover))
+            .on_click(() => emit({ action: "open_with_editor", editorId: ed.id }))
+            .child(div().w(12).flex_none().text_color(active ? t.accent : t.dim).child(active ? "✓" : ""))
+            .child(div().flex_1().min_w(0).truncate().child(ed.label || ed.shortLabel || ed.id))
+            .child(div().flex_none().text_size(11).text_color(t.dim).child(ed.shortLabel || ""));
+        })
+      )
+      .child(div().flex_none().w_full().h(1).my(4).bg(t.border))
+      .child(
+        h_flex()
+          .id("editor-opt-rescan")
+          .flex_none()
+          .w_full()
+          .h(30)
+          .px(10)
+          .rounded(6)
+          .items_center()
+          .gap(8)
+          .text_color(t.muted)
+          .cursor_pointer()
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click(() => emit({ action: "rescan_editors" }))
+          .child("↻  Re-scan editors on host")
+      );
+  }
+
+  renderEditorTitlebar() {
+    const t = theme();
+    const p = this.initProps || {};
+    const overlayId = p.overlay ?? props()?.overlay;
+    const termAddr = p.terminal || "";
+    const machine = p.on ?? null;
+    const hostLabel = machine || (typeof settings()?.wsl === "string" && settings().wsl ? `wsl:${settings().wsl}` : "local");
+    const matchingSpaces = spaces().filter(s => (s.machine ?? null) === machine);
+    const targetSpace = matchingSpaces.find(s => s.active) ?? matchingSpaces[0] ?? null;
+    const activeTabId = targetSpace?.tabs?.find(tab => tab.active)?.id ?? null;
+    const hasTabPane = Boolean(activeTabId && panes().some(pane => pane.tab === activeTabId));
+
+    const keepInPlace = (place) => {
+      if (!termAddr || !targetSpace) return;
+      LIVE_EDITOR_SESSIONS.delete(termAddr);
+      if (overlayId) closeOverlay(overlayId);
+      if (!targetSpace.active) run("space.select", { id: targetSpace.id });
+      run("terminal.keep", { terminal: termAddr, place });
+    };
+
+    const closeAndKill = () => {
+      if (termAddr) LIVE_EDITOR_SESSIONS.delete(termAddr);
+      if (overlayId) closeOverlay(overlayId);
+      if (termAddr) run("terminal.kill", { terminal: termAddr });
+    };
+
+    return h_flex()
+      .id("my-files-editor-titlebar")
+      .size_full()
+      .px(10)
+      .gap(6)
+      .items_center()
+      .bg(t.surface)
+      .border_b(1)
+      .border_color(t.border)
+      .text_size(12)
+      .child(
+        div()
+          .flex_none()
+          .px(6)
+          .py(1)
+          .rounded(4)
+          .bg(t.raised)
+          .text_size(11)
+          .text_color(t.foreground)
+          .child(p.editorLabel || "Editor")
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .font_semibold()
+          .text_color(t.foreground)
+          .child(p.displayPath || p.fullPath || "")
+      )
+      .child(
+        div()
+          .flex_none()
+          .text_size(11)
+          .text_color(t.dim)
+          .child(hostLabel)
+      )
+      .when(Boolean(targetSpace && termAddr), el =>
+        el
+          .child(toolbarButton("editor-win-split", "⤢ Split", t, () => keepInPlace(hasTabPane ? "right" : "tab"), { stopWindowDrag: true }))
+          .child(toolbarButton("editor-win-tab", "⊞ Tab", t, () => keepInPlace("tab"), { stopWindowDrag: true }))
+      )
+      .child(
+        toolbarButton("editor-win-close", "✕", t, closeAndKill, { width: 22, stopWindowDrag: true })
+      );
   }
 
   renderMenuPopup() {
@@ -2693,6 +3226,26 @@ export default class Files extends View {
                   .when(isWindow, el => el.on_mouse_down("left", stopDragProp))
                   .on_click((_e, cx) => this.switchToRawMode(cx))
                   .child("View Raw Source")
+              )
+              .when(this.canEditCurrentFile(), el =>
+                el.child(
+                  h_flex()
+                    .id("html-fallback-edit")
+                    .px(10)
+                    .h(26)
+                    .rounded(5)
+                    .items_center()
+                    .justify_center()
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_color(t.foreground)
+                    .text_size(12)
+                    .cursor_pointer()
+                    .when(isWindow, el2 => el2.on_mouse_down("left", stopDragProp))
+                    .on_click((_e, cx) => this.openInTerminalEditor(cx))
+                    .child("Edit in Terminal")
+                )
               )
               .when(canSimpleHtml, el =>
                 el.child(
@@ -3332,6 +3885,9 @@ export default class Files extends View {
     const breadcrumb = resolveDisplayBreadcrumb(effectiveRoot, displayRel, this.file);
 
     const headerControls = [];
+    if (this.canEditCurrentFile()) {
+      headerControls.push(this.renderEditSplitButton(t, { compact: narrow, stopWindowDrag: isWindow }));
+    }
     if (this.usesHtmlPreview() || this.isMarkdown) {
       headerControls.push(this.renderModeToggle(t, isWindow));
     }
@@ -3414,6 +3970,12 @@ export default class Files extends View {
     if (this.role === "menu") {
       return this.renderMenuPopup();
     }
+    if (this.role === "editor_menu") {
+      return this.renderEditorMenuPopup();
+    }
+    if (this.role === "editor_titlebar") {
+      return this.renderEditorTitlebar();
+    }
 
     // Consume popup menu actions targeting this specific instance outside render's synchronous notify.
     const menuAction = shared(MENU_SHARED_KEY);
@@ -3421,8 +3983,51 @@ export default class Files extends View {
       this.lastMenuNonce = menuAction.nonce;
       if (menuAction.targetKey === this.targetKey) {
         const actionName = menuAction.action;
-        cx.spawn(async cx2 => {
+        cx.timer.after(0, cx2 => {
           this.handleMenuAction(actionName, cx2);
+        });
+      }
+    }
+
+    // Consume editor picker menu actions targeting this specific instance outside render().
+    const editorMenuAction = shared(EDITOR_MENU_SHARED_KEY);
+    if (editorMenuAction?.nonce && editorMenuAction.nonce !== this.lastEditorMenuNonce) {
+      this.lastEditorMenuNonce = editorMenuAction.nonce;
+      if (editorMenuAction.targetKey === this.targetKey) {
+        const actionType = editorMenuAction.action;
+        const selectedId = editorMenuAction.editorId;
+        cx.timer.after(0, cx2 => {
+          if (actionType === "open_with_editor") {
+            this.openInTerminalEditor(cx2, { editorId: selectedId });
+          } else if (actionType === "rescan_editors") {
+            this.openEditorPickerMenu(cx2, { forceRescan: true });
+          }
+        });
+      }
+    }
+
+    // Reload preview immediately when a launched terminal editor exits.
+    if (this.watchedEditorTerminals?.size > 0) {
+      const now = Date.now();
+      const liveSet = new Set(terminals().map(term => term.address));
+      let anyExited = false;
+      for (const [addr, meta] of [...this.watchedEditorTerminals.entries()]) {
+        if (liveSet.has(addr)) {
+          meta.seenLive = true;
+        } else if (meta.seenLive || (now - meta.launchedAt > 3000)) {
+          this.watchedEditorTerminals.delete(addr);
+          LIVE_EDITOR_SESSIONS.delete(addr);
+          anyExited = true;
+        }
+      }
+      if (anyExited) {
+        cx.timer.after(0, cx2 => {
+          if (this.closing) return;
+          if (this.usesHtmlPreview() && this.viewMode === "preview") {
+            this.reloadHtmlSession(cx2, true);
+          } else if (!this.isImage && (this.file || this.linkedMarkdownReturn)) {
+            this.reloadOpenFile(cx2, { preserveOnError: true });
+          }
         });
       }
     }
@@ -3535,6 +4140,9 @@ export default class Files extends View {
                 })
                 .child("⇅")
             )
+          )
+          .when(this.canEditCurrentFile(), el =>
+            el.child(this.renderEditSplitButton(t, { compact: Boolean(showModeToggle && isNarrowToolbar(this.panelWidth)) }))
           )
           .when(showModeToggle, el => el.child(this.renderModeToggle(t, false)))
       )
