@@ -2566,7 +2566,6 @@ export default class Files extends View {
         ]
       }
     });
-    run("pane.focus", { terminal: session.terminal });
   }
 
   openInTerminalEditor(cx, { editorId = null, forceRescan = false } = {}) {
@@ -2667,8 +2666,6 @@ export default class Files extends View {
         LIVE_EDITOR_SESSIONS.set(address, session);
         this.watchedEditorTerminals.set(address, { launchedAt: now, seenLive });
         this.openEditorLayoutOverlay(session);
-        await cx2.sleep(40);
-        if (!this.closing) run("pane.focus", { terminal: address });
       } catch (err) {
         notify({
           title: "Cannot open terminal editor",
