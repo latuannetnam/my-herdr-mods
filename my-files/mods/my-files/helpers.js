@@ -1159,7 +1159,8 @@ function buildEditorListFromProbe({ visual = "", editor = "", foundMap = new Map
     const foundPath = canonicalFound.get(id);
     if (!foundPath) continue;
     usedIds.add(id);
-    const wrapped = wrapGitUtf8(id, foundPath, []);
+    const defaultArgs = id === "vim" ? ["-n"] : [];
+    const wrapped = wrapGitUtf8(id, foundPath, defaultArgs);
     editors.push({
       id,
       label: EDITOR_LABELS[id] || id,
@@ -1365,14 +1366,24 @@ export function isEditableFileView({
   return true;
 }
 
+export function isEditorTempFileName(name) {
+  if (typeof name !== "string" || !name) return false;
+  const parts = name.split(/[\\/]/);
+  const base = parts[parts.length - 1] || "";
+  if (!base) return false;
+  if (/\.(swp|swo|swn|un~)$/i.test(base)) return true;
+  if (base.endsWith("~")) return true;
+  if (base.startsWith(".#")) return true;
+  if (base.length >= 2 && base.startsWith("#") && base.endsWith("#")) return true;
+  return false;
+}
+
 export function isSwapOrTempWatchPath(changedPath) {
   if (typeof changedPath !== "string" || !changedPath) return false;
   const parts = changedPath.split(/[\\/]/);
   const base = parts[parts.length - 1] || "";
   if (!base) return false;
-  if (/\.(swp|swo|swn|tmp)$/i.test(base)) return true;
-  if (base.endsWith("~")) return true;
-  if (base.startsWith(".#")) return true;
-  if (base.length >= 2 && base.startsWith("#") && base.endsWith("#")) return true;
+  if (isEditorTempFileName(base)) return true;
+  if (/\.tmp$/i.test(base)) return true;
   return false;
 }

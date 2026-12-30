@@ -49,6 +49,7 @@ import {
   dirnameForHostPath,
   buildHcEditorRunArgs,
   isEditableFileView,
+  isEditorTempFileName,
   isSwapOrTempWatchPath
 } from "./helpers.js";
 
@@ -760,6 +761,27 @@ test("isGuiEditorCommand rejects GUI editors and allows TUI editors including em
   }
 });
 
+test("parsePosixEditorProbeOutput passes -n only to auto-detected vim", () => {
+  const posixVimParsed = parsePosixEditorProbeOutput([
+    "OS=Linux",
+    "VISUAL=",
+    "EDITOR=",
+    "FOUND=nvim\t/usr/bin/nvim",
+    "FOUND=vim\t/usr/bin/vim",
+    "FOUND=nano\t/usr/bin/nano",
+    "FOUND=vi\t/usr/bin/vi"
+  ].join("\n"));
+  assert.deepEqual(
+    posixVimParsed.editors.map((e) => [e.id, e.command, e.args, e.source]),
+    [
+      ["nvim", "/usr/bin/nvim", [], "detected"],
+      ["vim", "/usr/bin/vim", ["-n"], "detected"],
+      ["nano", "/usr/bin/nano", [], "detected"],
+      ["vi", "/usr/bin/vi", [], "detected"]
+    ]
+  );
+});
+
 test("parsePosixEditorProbeOutput detects macOS/Linux priority, filters GUI VISUAL/EDITOR, and handles emacs -nw", () => {
   const macOut = [
     "OS=Darwin",
@@ -835,7 +857,7 @@ test("parseWindowsEditorProbeOutput orders Windows TUI editors, wraps Git usr/bi
     [
       ["nano", "Nano", envExe, ["LANG=C.UTF-8", "LC_ALL=C.UTF-8", "C:\\Program Files\\Git\\usr\\bin\\nano.exe"], "env"],
       ["edit", "Microsoft Edit", "C:\\WINDOWS\\system32\\edit.exe", [], "detected"],
-      ["vim", "Vim", envExe, ["LANG=C.UTF-8", "LC_ALL=C.UTF-8", "C:\\Program Files\\Git\\usr\\bin\\vim.exe"], "detected"]
+      ["vim", "Vim", envExe, ["LANG=C.UTF-8", "LC_ALL=C.UTF-8", "C:\\Program Files\\Git\\usr\\bin\\vim.exe", "-n"], "detected"]
     ]
   );
   assert.equal(selectPreferredEditor(parsed.editors, "vim")?.id, "vim");
@@ -984,7 +1006,7 @@ test("normalizeHostFilePath, dirnameForHostPath, and buildHcEditorRunArgs handle
   assert.throws(() => buildHcEditorRunArgs({ editor: { command: "vi" }, filePath: "bad\0file" }));
 });
 
-test("isEditableFileView and isSwapOrTempWatchPath filter non-editable views and editor swap files", () => {
+test("isEditableFileView, isEditorTempFileName, and isSwapOrTempWatchPath filter non-editable views and editor swap files", () => {
   assert.equal(isEditableFileView({ file: null }), false);
   assert.equal(isEditableFileView({ file: "pic.png", isImage: true }), false);
   assert.equal(isEditableFileView({ file: "bin.dat", isBinaryFile: true }), false);
@@ -993,6 +1015,20 @@ test("isEditableFileView and isSwapOrTempWatchPath filter non-editable views and
   assert.equal(isEditableFileView({ file: "README.md" }), true);
   assert.equal(isEditableFileView({ file: "huge.log", fileError: "Cannot preview this file (binary, too large, or unreadable)" }), true);
   assert.equal(isEditableFileView({ file: null, linkedMarkdownReturn: { file: "index.html" } }), true);
+
+  assert.equal(isEditorTempFileName(".README.md.swp"), true);
+  assert.equal(isEditorTempFileName("notes.swo"), true);
+  assert.equal(isEditorTempFileName("notes.swn"), true);
+  assert.equal(isEditorTempFileName("notes.md.un~"), true);
+  assert.equal(isEditorTempFileName("notes.md~"), true);
+  assert.equal(isEditorTempFileName(".#notes.md"), true);
+  assert.equal(isEditorTempFileName("#notes.md#"), true);
+  assert.equal(isEditorTempFileName("README.md"), false);
+  assert.equal(isEditorTempFileName("swap.js"), false);
+  assert.equal(isEditorTempFileName("foo.tmp"), false);
+  assert.equal(isEditorTempFileName(".tmp"), false);
+  assert.equal(isEditorTempFileName(""), false);
+  assert.equal(isEditorTempFileName(null), false);
 
   assert.equal(isSwapOrTempWatchPath("/home/demo/.notes.md.swp"), true);
   assert.equal(isSwapOrTempWatchPath("C:\\Users\\demo\\a.swo"), true);

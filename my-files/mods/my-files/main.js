@@ -58,6 +58,7 @@ import {
   dirnameForHostPath,
   buildHcEditorRunArgs,
   isEditableFileView,
+  isEditorTempFileName,
   isSwapOrTempWatchPath
 } from "./helpers.js";
 import { createHtmlPreviewClient } from "./html-client.js";
@@ -2003,8 +2004,9 @@ export default class Files extends View {
 
   async loadFolder(path, context) {
     const { on, cwd: root } = context;
-    const entries = await directory(path ? `${root}/${path}` : root, on);
+    const rawEntries = await directory(path ? `${root}/${path}` : root, on);
     if (!this.current(context) || (path && !this.folders.has(path))) return;
+    const entries = rawEntries.filter(e => e.dir || !isEditorTempFileName(e.name));
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;

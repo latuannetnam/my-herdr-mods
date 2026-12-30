@@ -43,3 +43,12 @@ data/
 # Superpowers worktrees and SDD scratch workspaces
 .worktrees/
 .superpowers/
+
+# Editor swap, lock & backup files (Vim/Neovim/Nano/Emacs)
+*.swp
+*.swo
+*.swn
+*.un~
+*~
+.#*
+#*#
